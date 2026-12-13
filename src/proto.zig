@@ -1,0 +1,436 @@
+//! Line-oriented command protocol for vectord.
+//!
+//! The wire format is plain text: one command per line, LF-terminated, fields
+//! separated by spaces. Responses are one or more LF-terminated lines. Every
+//! command produces either a success response or an `ERR` line; malformed
+//! input never crashes the interpreter.
+//!
+//! The command table (collection handles are returned by `NEW`, never reused):
+//!
+//!   PING                                        -> `PONG`
+//!   NEW <dims> <elem_bytes> <signed|unsigned>   -> `OK <collection_id>`
+//!   LIST                                        -> `OK <n>` + n `COLLECTION` lines
+//!   ADD <collection_id> <d0> ... <dN>           -> `OK <vector_id>`
+//!   DEL <collection_id> <vector_id>             -> `OK <vector_id>`
+//!   SEARCH <collection_id> <k> <q0> ... <qN>    -> `OK <n>` + n `HIT` lines
+//!   SETTEXT <collection_id> <vector_id> <text>  -> `OK`
+//!   GETTEXT <collection_id> <vector_id>         -> `OK <text>` or `OK`
+//!   DROP <collection_id>                        -> `OK`
+//!
+//! Notes:
+//!  * `k == 0` in SEARCH means "all live vectors"; hits are best-first.
+//!  * `HIT <id> <score>` is followed by the vector's text, if it has one.
+//!  * SETTEXT takes the rest of the line verbatim (it may contain spaces).
+//!    Trailing whitespace is stripped with the line; empty text clears it.
+//!  * Commands are case-sensitive.
+//!
+//! The universe of integer values on the wire is `i256` decimal; the engine
+//! validates each value against the collection's declared element type.
+
+const std = @import("std");
+const db = @import("db.zig");
+
+/// Longest accepted request line. Longer lines are rejected as `BadRequest`
+/// rather than buffered without bound.
+pub const max_line_length: usize = 64 * 1024;
+
+/// Errors a single command can fail with. `OutOfMemory` is special: it is
+/// reported to the caller (the connection should be closed), not turned into
+/// an `ERR` line. `DoesNotExist` from the engine is translated by each
+/// command into `NoSuchCollection`/`NoSuchVector`.
+const CommandError = db.CollectionError || error{
+    BadRequest,
+    UnknownCommand,
+    NoSuchCollection,
+    NoSuchVector,
+};
+
+/// One connection's command interpreter and the state behind it.
+///
+/// Collections are addressed by their position in `db.collections`, which is
+/// stable because handles are never reused — `DROP` empties the collection and
+/// clears its `live` flag instead of removing it. (The cost is that a dropped
+/// handle keeps its slot, so `max_collections` counts lifetime creates.)
+pub const Server = struct {
+    db: db.Database,
+
+    /// Per handle: whether the collection is still live. Index-aligned with
+    /// `db.collections.items`.
+    live: std.ArrayList(bool),
+
+    /// Guards `db` and `live`: `SEARCH`/`GETTEXT`/`LIST`/`PING` hold it
+    /// shared, every mutation holds it exclusively.
+    lock: std.Io.RwLock = .init,
+
+    pub fn init(gpa: std.mem.Allocator) db.DBCreationError!Server {
+        var database = try db.Database.init(gpa);
+        errdefer database.deinit(gpa);
+        const live = try std.ArrayList(bool).initCapacity(gpa, db.Database.initial_collection_capacity);
+        return .{ .db = database, .live = live, .lock = .init };
+    }
+
+    pub fn deinit(s: *Server, gpa: std.mem.Allocator) void {
+        s.live.deinit(gpa);
+        s.db.deinit(gpa);
+    }
+
+    /// Interprets one request line and appends the response bytes to `out`.
+    ///
+    /// Only `error.OutOfMemory` escapes: every protocol/engine error is
+    /// rendered as an `ERR` line, and the server can keep the connection open.
+    ///
+    /// Safe to call concurrently from multiple connection threads: read-only
+    /// commands share the lock, mutations take it exclusively. `out` must be
+    /// connection-local.
+    pub fn execute(s: *Server, io: std.Io, gpa: std.mem.Allocator, line: []const u8, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        if (line.len > max_line_length) {
+            return writeError(out, gpa, error.BadRequest);
+        }
+        const trimmed = std.mem.trim(u8, line, " \r\n");
+
+        const verb_end = std.mem.indexOfScalar(u8, trimmed, ' ') orelse trimmed.len;
+        const shared = isReadOnly(trimmed[0..verb_end]);
+        if (shared) {
+            s.lock.lockSharedUncancelable(io);
+        } else {
+            s.lock.lockUncancelable(io);
+        }
+        defer if (shared) s.lock.unlockShared(io) else s.lock.unlock(io);
+
+        s.dispatch(gpa, trimmed, out) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try writeError(out, gpa, err),
+        };
+    }
+
+    fn dispatch(s: *Server, gpa: std.mem.Allocator, line: []const u8, out: *std.ArrayList(u8)) CommandError!void {
+        if (line.len == 0) return error.BadRequest;
+
+        var tokens = std.mem.tokenizeScalar(u8, line, ' ');
+        const command = tokens.next() orelse return error.BadRequest;
+
+        if (std.mem.eql(u8, command, "PING")) {
+            try out.appendSlice(gpa, "PONG\n");
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "NEW")) {
+            const dims_tok = tokens.next() orelse return error.BadRequest;
+            const elem_tok = tokens.next() orelse return error.BadRequest;
+            const signed_tok = tokens.next() orelse return error.BadRequest;
+            if (tokens.next() != null) return error.BadRequest;
+
+            const dims = std.fmt.parseInt(u11, dims_tok, 10) catch return error.BadRequest;
+            const elem_size = std.fmt.parseInt(u8, elem_tok, 10) catch return error.BadRequest;
+            if (dims == 0) return error.BadRequest;
+            const signed = if (std.mem.eql(u8, signed_tok, "signed"))
+                true
+            else if (std.mem.eql(u8, signed_tok, "unsigned"))
+                false
+            else
+                return error.BadRequest;
+
+            // Reserve the handle slot before creating the collection, so a
+            // failure can never misalign `live` with `db.collections`.
+            try s.live.ensureUnusedCapacity(gpa, 1);
+            _ = try s.db.add_collection(gpa, elem_size, signed, dims);
+            s.live.appendAssumeCapacity(true);
+
+            const handle = s.live.items.len - 1;
+            try out.print(gpa, "OK {d}\n", .{handle});
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "LIST")) {
+            if (tokens.next() != null) return error.BadRequest;
+
+            var live_count: usize = 0;
+            for (s.live.items) |is_live| {
+                if (is_live) live_count += 1;
+            }
+            try out.print(gpa, "OK {d}\n", .{live_count});
+            for (s.live.items, 0..) |is_live, handle| {
+                if (!is_live) continue;
+                const c = &s.db.collections.items[handle];
+                try out.print(gpa, "COLLECTION {d} {d} {d} {s} {d}\n", .{
+                    handle,
+                    c.size,
+                    c.elem_size,
+                    if (c.signed) "signed" else "unsigned",
+                    c.count(),
+                });
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "ADD")) {
+            const handle = try nextU64(&tokens);
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            var values: std.ArrayList(i256) = .empty;
+            defer values.deinit(gpa);
+            try parseValues(gpa, &tokens, &values);
+
+            const id = try c.add_vector(gpa, values.items);
+            try out.print(gpa, "OK {d}\n", .{id});
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "DEL")) {
+            const handle = try nextU64(&tokens);
+            const vector_id = try nextU64(&tokens);
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            _ = c.delete_vector(gpa, vector_id) catch |err| switch (err) {
+                error.DoesNotExist => return error.NoSuchVector,
+                else => return err,
+            };
+            try out.print(gpa, "OK {d}\n", .{vector_id});
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "SEARCH")) {
+            const handle = try nextU64(&tokens);
+            const k_tok = tokens.next() orelse return error.BadRequest;
+            const k = std.fmt.parseInt(u16, k_tok, 10) catch return error.BadRequest;
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            var query: std.ArrayList(i256) = .empty;
+            defer query.deinit(gpa);
+            try parseValues(gpa, &tokens, &query);
+
+            const hits = try c.search(gpa, query.items, k);
+            defer gpa.free(hits);
+
+            try out.print(gpa, "OK {d}\n", .{hits.len});
+            for (hits) |hit| {
+                try out.print(gpa, "HIT {d} {d}", .{ hit.id, hit.score });
+                if (c.get_text(hit.id)) |text| {
+                    try out.append(gpa, ' ');
+                    try out.appendSlice(gpa, text);
+                }
+                try out.append(gpa, '\n');
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "SETTEXT")) {
+            // Text is the rest of the line, so it is parsed by hand rather
+            // than by the whitespace tokenizer.
+            const rest = std.mem.trimStart(u8, line[command.len..], " ");
+            const handle_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.BadRequest;
+            const handle = std.fmt.parseInt(u64, rest[0..handle_end], 10) catch return error.BadRequest;
+
+            const after_handle = std.mem.trimStart(u8, rest[handle_end + 1 ..], " ");
+            const id_end = std.mem.indexOfScalar(u8, after_handle, ' ');
+            const id_tok = if (id_end) |idx| after_handle[0..idx] else after_handle;
+            const vector_id = std.fmt.parseInt(u64, id_tok, 10) catch return error.BadRequest;
+            const text = if (id_end) |idx| after_handle[idx + 1 ..] else "";
+
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+            c.set_text(gpa, vector_id, text) catch |err| switch (err) {
+                error.DoesNotExist => return error.NoSuchVector,
+                else => return err,
+            };
+            try out.appendSlice(gpa, "OK\n");
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "GETTEXT")) {
+            const handle = try nextU64(&tokens);
+            const vector_id = try nextU64(&tokens);
+            if (tokens.next() != null) return error.BadRequest;
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            if (!c.has_vector(vector_id)) return error.NoSuchVector;
+            if (c.get_text(vector_id)) |text| {
+                try out.appendSlice(gpa, "OK ");
+                try out.appendSlice(gpa, text);
+                try out.append(gpa, '\n');
+            } else {
+                try out.appendSlice(gpa, "OK\n");
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, command, "DROP")) {
+            const handle = try nextU64(&tokens);
+            if (tokens.next() != null) return error.BadRequest;
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            c.deinit(gpa);
+            s.live.items[@intCast(handle)] = false;
+            try out.appendSlice(gpa, "OK\n");
+            return;
+        }
+
+        return error.UnknownCommand;
+    }
+
+    /// Resolves a public handle to a live collection, or null if the handle is
+    /// unknown or its collection was dropped.
+    fn collection(s: *Server, handle: u64) ?*db.Collection {
+        if (handle >= s.live.items.len) return null;
+        const idx: usize = @intCast(handle);
+        if (!s.live.items[idx]) return null;
+        return &s.db.collections.items[idx];
+    }
+};
+
+/// Commands that only observe shared state and therefore run under the
+/// shared lock. Everything else — including unknown commands — runs under
+/// the exclusive lock.
+fn isReadOnly(command: []const u8) bool {
+    return std.mem.eql(u8, command, "PING") or
+        std.mem.eql(u8, command, "LIST") or
+        std.mem.eql(u8, command, "SEARCH") or
+        std.mem.eql(u8, command, "GETTEXT");
+}
+
+/// Parses the next whitespace-separated token as an unsigned decimal integer.
+fn nextU64(tokens: *std.mem.TokenIterator(u8, .scalar)) CommandError!u64 {
+    const tok = tokens.next() orelse return error.BadRequest;
+    return std.fmt.parseInt(u64, tok, 10) catch error.BadRequest;
+}
+
+/// Consumes every remaining token as an `i256` decimal. Dimension-count
+/// validation belongs to the engine, which reports `DimensionMismatch`.
+fn parseValues(gpa: std.mem.Allocator, tokens: *std.mem.TokenIterator(u8, .scalar), values: *std.ArrayList(i256)) CommandError!void {
+    while (tokens.next()) |tok| {
+        const value = std.fmt.parseInt(i256, tok, 10) catch return error.BadRequest;
+        try values.append(gpa, value);
+    }
+}
+
+/// Renders any command failure as a stable, machine-readable error line.
+fn writeError(out: *std.ArrayList(u8), gpa: std.mem.Allocator, err: anyerror) error{OutOfMemory}!void {
+    const code: []const u8 = switch (err) {
+        error.BadRequest => "BadRequest",
+        error.UnknownCommand => "UnknownCommand",
+        error.NoSuchCollection => "NoSuchCollection",
+        error.NoSuchVector => "NoSuchVector",
+        error.DimensionMismatch => "DimensionMismatch",
+        error.ValueOutOfRange => "ValueOutOfRange",
+        error.InvalidElementType => "InvalidElementType",
+        error.MaxCollectionsReached => "MaxCollectionsReached",
+        else => "Internal",
+    };
+    try out.print(gpa, "ERR {s}\n", .{code});
+}
+
+const testing = std.testing;
+
+/// Runs one request and returns the response as a caller-owned slice.
+fn send(s: *Server, line: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    try s.execute(std.testing.io, testing.allocator, line, &out);
+    return out.toOwnedSlice(testing.allocator);
+}
+
+fn expectResponse(s: *Server, line: []const u8, expected: []const u8) !void {
+    const got = try send(s, line);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "protocol: vector lifecycle, search, text, and list" {
+    var s = try Server.init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try expectResponse(&s, "PING", "PONG\n");
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+    try expectResponse(&s, "NEW 3 2 signed", "OK 1\n");
+
+    try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+    try expectResponse(&s, "ADD 0 5 6", "OK 1\n");
+    try expectResponse(&s, "ADD 0 10 20", "OK 2\n");
+
+    // Best-first dot product, k = 2.
+    try expectResponse(&s, "SEARCH 0 2 5 6", "OK 2\nHIT 2 170\nHIT 1 61\n");
+
+    // Text participates in results and round-trips with spaces intact.
+    try expectResponse(&s, "SETTEXT 0 1 hello, big world", "OK\n");
+    try expectResponse(&s, "GETTEXT 0 1", "OK hello, big world\n");
+    try expectResponse(&s, "GETTEXT 0 2", "OK\n");
+    try expectResponse(&s, "SEARCH 0 2 5 6", "OK 2\nHIT 2 170\nHIT 1 61 hello, big world\n");
+
+    // Deleting frees the id and the text; the hit list shrinks.
+    try expectResponse(&s, "DEL 0 1", "OK 1\n");
+    try expectResponse(&s, "GETTEXT 0 1", "ERR NoSuchVector\n");
+    try expectResponse(&s, "SEARCH 0 2 5 6", "OK 2\nHIT 2 170\nHIT 0 17\n");
+
+    try expectResponse(&s, "LIST", "OK 2\nCOLLECTION 0 2 1 unsigned 2\nCOLLECTION 1 3 2 signed 0\n");
+}
+
+test "protocol: drop empties a collection and frees its handle" {
+    var s = try Server.init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    const waited = try send(&s, "NEW 2 1 unsigned");
+    testing.allocator.free(waited);
+    const added = try send(&s, "ADD 0 1 2");
+    testing.allocator.free(added);
+    try testing.expectEqual(@as(usize, 1), s.db.collections.items[0].count());
+
+    try expectResponse(&s, "DROP 0", "OK\n");
+    try testing.expectEqual(@as(usize, 0), s.db.collections.items[0].count());
+    try expectResponse(&s, "LIST", "OK 0\n");
+    try expectResponse(&s, "ADD 0 1 2", "ERR NoSuchCollection\n");
+    try expectResponse(&s, "DROP 0", "ERR NoSuchCollection\n");
+
+    // Handles are never reused: the next collection is handle 1.
+    try expectResponse(&s, "NEW 1 1 unsigned", "OK 1\n");
+    try expectResponse(&s, "ADD 1 255", "OK 0\n");
+}
+
+test "protocol: malformed input and engine errors are reported, not fatal" {
+    var s = try Server.init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+
+    try expectResponse(&s, "BOGUS", "ERR UnknownCommand\n");
+    try expectResponse(&s, "", "ERR BadRequest\n");
+    try expectResponse(&s, "NEW 2 1", "ERR BadRequest\n");
+    try expectResponse(&s, "NEW 2 1 maybe", "ERR BadRequest\n");
+    try expectResponse(&s, "NEW 0 1 unsigned", "ERR BadRequest\n");
+    try expectResponse(&s, "NEW 2 0 unsigned", "ERR InvalidElementType\n");
+    try expectResponse(&s, "NEW 2 33 unsigned", "ERR InvalidElementType\n");
+
+    try expectResponse(&s, "ADD 9 1 2", "ERR NoSuchCollection\n");
+    try expectResponse(&s, "ADD 0 1", "ERR DimensionMismatch\n");
+    try expectResponse(&s, "ADD 0 1 2 3", "ERR DimensionMismatch\n");
+    try expectResponse(&s, "ADD 0 1 x", "ERR BadRequest\n");
+    try expectResponse(&s, "ADD 0 1 300", "ERR ValueOutOfRange\n");
+    try expectResponse(&s, "ADD 0 -1 2", "ERR ValueOutOfRange\n");
+    try expectResponse(&s, "SEARCH 0 0 1", "ERR DimensionMismatch\n");
+    try expectResponse(&s, "SEARCH 0 nope 1 2", "ERR BadRequest\n");
+
+    try expectResponse(&s, "DEL 0 42", "ERR NoSuchVector\n");
+    try expectResponse(&s, "SETTEXT 0 42 hi", "ERR NoSuchVector\n");
+    try expectResponse(&s, "GETTEXT 0 42", "ERR NoSuchVector\n");
+    try expectResponse(&s, "GETTEXT 1 0", "ERR NoSuchCollection\n");
+    try expectResponse(&s, "SETTEXT 0 0", "ERR NoSuchVector\n");
+
+    // The session is still usable after all of the above.
+    try expectResponse(&s, "ADD 0 7 8", "OK 0\n");
+    try expectResponse(&s, "SEARCH 0 1 7 8", "OK 1\nHIT 0 113\n");
+}
+
+test "protocol: k = 0 returns all hits; empty text clears a payload" {
+    var s = try Server.init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
+    try expectResponse(&s, "ADD 0 1", "OK 0\n");
+    try expectResponse(&s, "ADD 0 2", "OK 1\n");
+
+    try expectResponse(&s, "SETTEXT 0 0 payload", "OK\n");
+    try expectResponse(&s, "SETTEXT 0 0", "OK\n");
+    try expectResponse(&s, "GETTEXT 0 0", "OK\n");
+
+    // Empty collection: search succeeds with zero hits.
+    try expectResponse(&s, "NEW 1 1 unsigned", "OK 1\n");
+    try expectResponse(&s, "SEARCH 1 0 5", "OK 0\n");
+}

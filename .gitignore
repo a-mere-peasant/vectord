@@ -1,0 +1,28 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+
+# Native build outputs
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.pdb
+
+# Runtime sockets
+*.sock
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment and editor files
+.env
+.DS_Store
+*.swp
+.idea/
+.vscode/
+scripts/
