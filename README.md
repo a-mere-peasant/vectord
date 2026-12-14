@@ -31,6 +31,10 @@ The socket path defaults to `/tmp/vectord.sock`. The daemon runs in the
 foreground and serves one thread per connection. A stale socket file from a
 previous run is removed at startup.
 
+`Ctrl-C` (`SIGINT`) or `SIGTERM` triggers a graceful shutdown: the daemon stops
+accepting connections, wakes and waits for active clients, removes the socket
+file, and exits cleanly.
+
 ```sh
 zig build run -- /tmp/vectord.sock
 ```
