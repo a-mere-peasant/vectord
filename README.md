@@ -5,6 +5,8 @@ signed or unsigned dimensions, indexes them by dot product, and speaks a small
 line-based protocol over a Unix domain socket.
 
 - Exact brute-force search with cached norms and Cauchy–Schwarz pruning.
+- Typed SIMD dot products for 1- and 2-byte dimensions, with exact integer
+  accumulation; wider types use the generic `f64` path.
 - Runtime element width (1–32 bytes) with an `i256` wire interchange type.
 - Stable public vector ids; deleted slots are recycled internally, ids are not.
 - Per-vector text payloads.
@@ -74,7 +76,9 @@ line; the connection stays usable after an error. Request lines are limited to
 | `DROP <collection_id>` | `OK` | Deinit a collection. Handles are never reused. |
 
 `HIT <id> <score> [text]` includes the payload text when the vector has one.
-Scores are dot products (higher is more similar), computed in `f64`.
+Scores are dot products (higher is more similar). The 1- and 2-byte fast paths
+accumulate in integers and then decode to `f64`; wider elements are scored
+directly in `f64`.
 
 `LIST` lines have the form:
 

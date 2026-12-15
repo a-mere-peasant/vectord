@@ -1,4 +1,5 @@
 const std = @import("std");
+const kernels = @import("kernels.zig");
 
 /// A collection of vectors of user-chosen integer types.
 ///
@@ -56,6 +57,55 @@ fn insertHit(gpa: std.mem.Allocator, hits: *std.ArrayList(Hit), hit: Hit) !void 
     }
     try hits.insert(gpa, lo, hit);
 }
+
+/// Writes `value` as `elem_size` little-endian bytes. Used for both stored
+/// vectors and the temporary query buffer, so the two encodings cannot drift.
+fn writeElementLE(dst: []u8, value: i256, elem_size: u8) void {
+    var raw: u256 = @bitCast(value);
+    for (0..elem_size) |i| {
+        dst[i] = @truncate(raw);
+        raw >>= 8;
+    }
+}
+
+/// Shared top-k buffer for both the typed and the generic search paths.
+const TopK = struct {
+    gpa: std.mem.Allocator,
+    hits: std.ArrayList(Hit) = .empty,
+    limit: usize,
+    want_all: bool,
+
+    fn init(gpa: std.mem.Allocator, limit: usize, want_all: bool) TopK {
+        return .{ .gpa = gpa, .limit = limit, .want_all = want_all };
+    }
+
+    fn deinit(self: *TopK) void {
+        self.hits.deinit(self.gpa);
+    }
+
+    /// The current worst score once the buffer is full, or null while the
+    /// result can still accept any hit without pruning.
+    fn worst(self: *const TopK) ?f64 {
+        if (self.want_all or self.hits.items.len < self.limit) return null;
+        return self.hits.items[self.hits.items.len - 1].score;
+    }
+
+    fn add(self: *TopK, hit: Hit) !void {
+        if (self.want_all) {
+            try self.hits.append(self.gpa, hit);
+        } else if (self.hits.items.len < self.limit) {
+            try insertHit(self.gpa, &self.hits, hit);
+        } else if (hit.score > self.hits.items[self.hits.items.len - 1].score) {
+            _ = self.hits.pop();
+            try insertHit(self.gpa, &self.hits, hit);
+        }
+    }
+
+    fn finish(self: *TopK) ![]Hit {
+        if (self.want_all) std.mem.sort(Hit, self.hits.items, {}, scoreDesc);
+        return self.hits.toOwnedSlice(self.gpa);
+    }
+};
 
 pub const Collection = struct {
     /// Width in bytes of one stored dimension (1..32).
@@ -289,12 +339,8 @@ pub const Collection = struct {
         //    memory that already exists (the bitmap, populated parallel
         //    entries, and the slot's byte span).
         for (elems, 0..) |elem, i| {
-            var raw: u256 = @bitCast(elem);
             const base = start + i * c.elem_size;
-            for (0..c.elem_size) |byte| {
-                c.dims.items[base + byte] = @truncate(raw);
-                raw >>= 8;
-            }
+            writeElementLE(c.dims.items[base..][0..c.elem_size], elem, c.elem_size);
         }
         c.alive.set(slot);
         c.slot_id.items[slot] = id; // recycled slots take the new id here
@@ -337,10 +383,12 @@ pub const Collection = struct {
     /// dimensions. The returned slice is owned by the caller and must be
     /// freed with `gpa`.
     ///
-    /// Math is done in `f64` (dimensions are extended through `i256` and
-    /// then widened), so scores are approximate for magnitudes beyond
-    /// ~2^53 and there is no integer-overflow path. Tombstoned slots are
-    /// skipped.
+    /// For 1- and 2-byte elements the scan uses typed SIMD kernels over the
+    /// stored little-endian bytes, with integer accumulation that is exact
+    /// for the supported dimension range. Wider elements, and queries whose
+    /// values do not fit the collection type, use the generic `f64`/`i256`
+    /// path. That path is approximate beyond ~2^53, as before. Tombstoned
+    /// slots are skipped by both paths.
     ///
     /// For `k > 0`, candidates are pruned with Cauchy–Schwarz: since
     /// `dot(q, v) <= ||q|| * ||v||`, a vector whose cached norm makes that
@@ -352,31 +400,112 @@ pub const Collection = struct {
     pub fn search(c: *const Collection, gpa: std.mem.Allocator, query: []const i256, k: u16) CollectionError![]Hit {
         if (query.len != c.size) return error.DimensionMismatch;
 
-        // Decode the query once and cache its norm for the pruning bound.
-        const q = try gpa.alloc(f64, query.len);
-        defer gpa.free(q);
+        // The norm is needed for pruning on both paths; compute it once.
         var query_norm_sq: f64 = 0;
-        for (query, 0..) |elem, i| {
-            q[i] = @floatFromInt(elem);
-            query_norm_sq += q[i] * q[i];
+        for (query) |elem| {
+            const f: f64 = @floatFromInt(elem);
+            query_norm_sq += f * f;
         }
         const query_norm = @sqrt(query_norm_sq);
 
-        var hits: std.ArrayList(Hit) = .empty;
-        errdefer hits.deinit(gpa);
+        // Typed fast path. Values must fit the stored type: otherwise the
+        // generic path preserves the historical behavior for arbitrary i256
+        // query components.
+        if (kernels.little_endian and c.elem_size <= 2 and c.queryFits(query)) {
+            const query_bytes = try c.encodeQuery(gpa, query);
+            defer gpa.free(query_bytes);
 
-        // `k == 0` asks for everything, which gives no threshold to prune
-        // against: collect and sort once at the end. For `k > 0`, keep a
-        // descending sorted top-k so the current worst score is at the end.
+            switch (c.elem_size) {
+                1 => return if (c.signed)
+                    c.searchTyped(gpa, query_bytes, query_norm, k, i32, kernels.dotI8)
+                else
+                    c.searchTyped(gpa, query_bytes, query_norm, k, u32, kernels.dotU8),
+                2 => return if (c.signed)
+                    c.searchTyped(gpa, query_bytes, query_norm, k, i64, kernels.dotI16)
+                else
+                    c.searchTyped(gpa, query_bytes, query_norm, k, u64, kernels.dotU16),
+                else => unreachable,
+            }
+        }
+
+        return c.searchGeneric(gpa, query, query_norm, k);
+    }
+
+    /// Whether every query component fits this collection's element type.
+    fn queryFits(c: *const Collection, query: []const i256) bool {
+        for (query) |elem| {
+            if (!c.fits(elem)) return false;
+        }
+        return true;
+    }
+
+    /// Encodes validated query components into the same little-endian layout
+    /// as stored vectors.
+    fn encodeQuery(c: *const Collection, gpa: std.mem.Allocator, query: []const i256) ![]u8 {
+        const bytes = try gpa.alloc(u8, query.len * @as(usize, c.elem_size));
+        errdefer gpa.free(bytes);
+
+        for (query, 0..) |elem, i| {
+            const base = i * @as(usize, c.elem_size);
+            writeElementLE(bytes[base..][0..c.elem_size], elem, c.elem_size);
+        }
+        return bytes;
+    }
+
+    /// Typed scan: the kernel reads the stored bytes and the pre-encoded query
+    /// directly, then the integer result is converted to f64 once per vector.
+    fn searchTyped(
+        c: *const Collection,
+        gpa: std.mem.Allocator,
+        query_bytes: []const u8,
+        query_norm: f64,
+        k: u16,
+        comptime Acc: type,
+        comptime dot: fn ([]const u8, []const u8) Acc,
+    ) CollectionError![]Hit {
         const want_all = k == 0;
         const limit: usize = if (want_all) std.math.maxInt(usize) else k;
+        var top = TopK.init(gpa, limit, want_all);
+        errdefer top.deinit();
 
         var slot: usize = 0;
         while (slot < c.alive.bit_length) : (slot += 1) {
             if (!c.alive.isSet(slot)) continue;
 
-            if (!want_all and hits.items.len == limit) {
-                const worst = hits.items[hits.items.len - 1].score;
+            if (top.worst()) |worst| {
+                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
+            }
+
+            const bytes = c.vector_bytes(slot).?;
+            const score: f64 = @floatFromInt(dot(bytes, query_bytes));
+            try top.add(.{ .id = c.slot_id.items[slot], .score = score });
+        }
+
+        return top.finish();
+    }
+
+    /// Generic path for wide elements and out-of-range query components.
+    fn searchGeneric(
+        c: *const Collection,
+        gpa: std.mem.Allocator,
+        query: []const i256,
+        query_norm: f64,
+        k: u16,
+    ) CollectionError![]Hit {
+        const q = try gpa.alloc(f64, query.len);
+        defer gpa.free(q);
+        for (query, 0..) |elem, i| q[i] = @floatFromInt(elem);
+
+        const want_all = k == 0;
+        const limit: usize = if (want_all) std.math.maxInt(usize) else k;
+        var top = TopK.init(gpa, limit, want_all);
+        errdefer top.deinit();
+
+        var slot: usize = 0;
+        while (slot < c.alive.bit_length) : (slot += 1) {
+            if (!c.alive.isSet(slot)) continue;
+
+            if (top.worst()) |worst| {
                 if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
             }
 
@@ -388,19 +517,10 @@ pub const Collection = struct {
                 score += q[dim] * @as(f64, @floatFromInt(stored));
             }
 
-            const hit = Hit{ .id = c.slot_id.items[slot], .score = score };
-            if (want_all) {
-                try hits.append(gpa, hit);
-            } else if (hits.items.len < limit) {
-                try insertHit(gpa, &hits, hit);
-            } else if (score > hits.items[hits.items.len - 1].score) {
-                _ = hits.pop();
-                try insertHit(gpa, &hits, hit);
-            }
+            try top.add(.{ .id = c.slot_id.items[slot], .score = score });
         }
 
-        if (want_all) std.mem.sort(Hit, hits.items, {}, scoreDesc);
-        return hits.toOwnedSlice(gpa);
+        return top.finish();
     }
 
     /// Whether `value` fits in this collection's declared dimension type.
@@ -764,6 +884,85 @@ test "pruned top-k matches the full scan" {
             }
         }
     }
+}
+
+test "typed fast path matches the generic scan" {
+    var db = try Database.init(testing.allocator);
+    defer db.deinit(testing.allocator);
+
+    const signed_vectors = [_][]const i256{
+        &.{ -128, 127, 0, 1, -1, 64, -64, 32 },
+        &.{ 5, -5, 10, -10, 15, -15, 20, -20 },
+        &.{ 0, 0, 0, 0, 0, 0, 0, 1 },
+        &.{ 100, -100, 50, -50, 25, -25, 12, -12 },
+    };
+    const unsigned_vectors = [_][]const i256{
+        &.{ 255, 128, 0, 1, 2, 64, 32, 16 },
+        &.{ 5, 250, 10, 240, 15, 225, 20, 200 },
+        &.{ 0, 0, 0, 0, 0, 0, 0, 65535 },
+        &.{ 100, 200, 50, 500, 25, 1000, 12, 2000 },
+    };
+    const queries = [_][]const i256{
+        &.{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        &.{ 127, 100, 0, 1, 2, 64, 32, 16 },
+        &.{ 127, 0, 0, 1, 2, 64, 32, 16 },
+    };
+
+    // 8-bit signed and 16-bit unsigned cover both lane widths and both
+    // signedness dispatches, so both searches take the typed path.
+    const i8c = try db.add_collection(testing.allocator, 1, true, 8);
+    const u16c = try db.add_collection(testing.allocator, 2, false, 8);
+    for (signed_vectors) |v| _ = try i8c.add_vector(testing.allocator, v);
+    for (unsigned_vectors) |v| _ = try u16c.add_vector(testing.allocator, v);
+
+    for (queries) |query| {
+        var query_norm_sq: f64 = 0;
+        for (query) |elem| {
+            const f: f64 = @floatFromInt(elem);
+            query_norm_sq += f * f;
+        }
+        const query_norm = @sqrt(query_norm_sq);
+
+        for ([_]u16{ 0, 1, 3 }) |k| {
+            const typed_i8 = try i8c.search(testing.allocator, query, k);
+            defer testing.allocator.free(typed_i8);
+            const generic_i8 = try i8c.searchGeneric(testing.allocator, query, query_norm, k);
+            defer testing.allocator.free(generic_i8);
+
+            try testing.expectEqual(generic_i8.len, typed_i8.len);
+            for (typed_i8, generic_i8) |t, g| {
+                try testing.expectEqual(g.id, t.id);
+                try testing.expectEqual(g.score, t.score);
+            }
+
+            const typed_u16 = try u16c.search(testing.allocator, query, k);
+            defer testing.allocator.free(typed_u16);
+            const generic_u16 = try u16c.searchGeneric(testing.allocator, query, query_norm, k);
+            defer testing.allocator.free(generic_u16);
+
+            try testing.expectEqual(generic_u16.len, typed_u16.len);
+            for (typed_u16, generic_u16) |t, g| {
+                try testing.expectEqual(g.id, t.id);
+                try testing.expectEqual(g.score, t.score);
+            }
+        }
+    }
+}
+
+test "out-of-range query components use the generic path" {
+    var db = try Database.init(testing.allocator);
+    defer db.deinit(testing.allocator);
+
+    // One-byte signed storage, but the query contains values that do not fit
+    // i8. Search must still work and produce the mathematically correct dot.
+    const c = try db.add_collection(testing.allocator, 1, true, 2);
+    _ = try c.add_vector(testing.allocator, &.{ 1, 2 });
+
+    const hits = try c.search(testing.allocator, &.{ 300, 5 }, 1);
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqual(@as(u64, 0), hits[0].id);
+    try testing.expectEqual(@as(f64, 310), hits[0].score);
 }
 
 test "recycled slot refreshes its cached norm" {

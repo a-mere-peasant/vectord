@@ -6,6 +6,9 @@ const Io = std.Io;
 /// so the database API living in `db.zig` is re-exported here.
 pub const db = @import("db.zig");
 
+/// Typed dot-product kernels used by the search fast path.
+pub const kernels = @import("kernels.zig");
+
 /// The wire protocol: request interpreter and response formatting.
 pub const proto = @import("proto.zig");
 
@@ -14,5 +17,6 @@ pub const proto = @import("proto.zig");
 // skips `db.zig` entirely (the re-export above is not a reference).
 test {
     _ = @import("db.zig");
+    _ = @import("kernels.zig");
     _ = @import("proto.zig");
 }
