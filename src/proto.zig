@@ -13,11 +13,18 @@
 //!   ADD <collection_id> <d0> ... <dN>           -> `OK <vector_id>`
 //!   DEL <collection_id> <vector_id>             -> `OK <vector_id>`
 //!   SEARCH <collection_id> <k> <q0> ... <qN>    -> `OK <n>` + n `HIT` lines
+//!   INDEX <collection_id> BUILD [nlist] [nprobe] -> `OK <nlist> <nprobe>`
+//!   INDEX <collection_id> STATUS                -> `OK <state> <nlist> <nprobe> <indexed>`
+//!   INDEX <collection_id> PROBE <nprobe>        -> `OK <nprobe>`
+//!   INDEX <collection_id> DROP                  -> `OK`
+//!   SEARCH_ANN <collection_id> <k> <q0> ... <qN> -> `OK <n>` + n `HIT` lines
 //!   SETTEXT <collection_id> <vector_id> <text>  -> `OK`
 //!   GETTEXT <collection_id> <vector_id>         -> `OK <text>` or `OK`
 //!   DROP <collection_id>                        -> `OK`
 //!
 //! Notes:
+//!  * SEARCH is always exact. SEARCH_ANN uses the IVF index when ready and
+//!    falls back to exact search when there is no index or it is dirty.
 //!  * `k == 0` in SEARCH means "all live vectors"; hits are best-first.
 //!  * `HIT <id> <score>` is followed by the vector's text, if it has one.
 //!  * SETTEXT takes the rest of the line verbatim (it may contain spaces).
@@ -43,6 +50,7 @@ const CommandError = db.CollectionError || error{
     UnknownCommand,
     NoSuchCollection,
     NoSuchVector,
+    NoSuchIndex,
 };
 
 /// One connection's command interpreter and the state behind it.
@@ -88,8 +96,7 @@ pub const Server = struct {
         }
         const trimmed = std.mem.trim(u8, line, " \r\n");
 
-        const verb_end = std.mem.indexOfScalar(u8, trimmed, ' ') orelse trimmed.len;
-        const shared = isReadOnly(trimmed[0..verb_end]);
+        const shared = isReadOnly(trimmed);
         if (shared) {
             s.lock.lockSharedUncancelable(io);
         } else {
@@ -214,6 +221,90 @@ pub const Server = struct {
             return;
         }
 
+        if (std.mem.eql(u8, command, "INDEX")) {
+            const handle = try nextU64(&tokens);
+            const action = tokens.next() orelse return error.BadRequest;
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            if (std.mem.eql(u8, action, "BUILD")) {
+                var nlist: ?u32 = null;
+                var nprobe: ?u32 = null;
+
+                if (tokens.next()) |nlist_tok| {
+                    nlist = std.fmt.parseInt(u32, nlist_tok, 10) catch return error.BadRequest;
+                    if (nlist.? == 0 or nlist.? > db.max_ivf_nlist) return error.BadRequest;
+
+                    if (tokens.next()) |nprobe_tok| {
+                        nprobe = std.fmt.parseInt(u32, nprobe_tok, 10) catch return error.BadRequest;
+                        if (nprobe.? == 0) return error.BadRequest;
+                    }
+                }
+                if (tokens.next() != null) return error.BadRequest;
+
+                const built = try c.buildIvf(gpa, nlist, nprobe);
+                try out.print(gpa, "OK {d} {d}\n", .{ built.nlist, built.nprobe });
+                return;
+            }
+
+            if (std.mem.eql(u8, action, "STATUS")) {
+                if (tokens.next() != null) return error.BadRequest;
+                const status = c.ivfStatus();
+                try out.print(gpa, "OK {s} {d} {d} {d}\n", .{
+                    @tagName(status.state),
+                    status.nlist,
+                    status.nprobe,
+                    status.indexed,
+                });
+                return;
+            }
+
+            if (std.mem.eql(u8, action, "PROBE")) {
+                const nprobe_tok = tokens.next() orelse return error.BadRequest;
+                const nprobe = std.fmt.parseInt(u32, nprobe_tok, 10) catch return error.BadRequest;
+                if (nprobe == 0) return error.BadRequest;
+                if (tokens.next() != null) return error.BadRequest;
+
+                const actual = c.setIvfNprobe(nprobe) orelse return error.NoSuchIndex;
+                try out.print(gpa, "OK {d}\n", .{actual});
+                return;
+            }
+
+            if (std.mem.eql(u8, action, "DROP")) {
+                if (tokens.next() != null) return error.BadRequest;
+                c.dropIvf(gpa);
+                try out.appendSlice(gpa, "OK\n");
+                return;
+            }
+
+            return error.BadRequest;
+        }
+
+        if (std.mem.eql(u8, command, "SEARCH_ANN")) {
+            const handle = try nextU64(&tokens);
+            const k_tok = tokens.next() orelse return error.BadRequest;
+            const k = std.fmt.parseInt(u16, k_tok, 10) catch return error.BadRequest;
+            if (k == 0) return error.BadRequest;
+            const c = s.collection(handle) orelse return error.NoSuchCollection;
+
+            var query: std.ArrayList(i256) = .empty;
+            defer query.deinit(gpa);
+            try parseValues(gpa, &tokens, &query);
+
+            const hits = try c.searchAnn(gpa, query.items, k);
+            defer gpa.free(hits);
+
+            try out.print(gpa, "OK {d}\n", .{hits.len});
+            for (hits) |hit| {
+                try out.print(gpa, "HIT {d} {d}", .{ hit.id, hit.score });
+                if (c.get_text(hit.id)) |text| {
+                    try out.append(gpa, ' ');
+                    try out.appendSlice(gpa, text);
+                }
+                try out.append(gpa, '\n');
+            }
+            return;
+        }
+
         if (std.mem.eql(u8, command, "SETTEXT")) {
             // Text is the rest of the line, so it is parsed by hand rather
             // than by the whitespace tokenizer.
@@ -279,12 +370,28 @@ pub const Server = struct {
 
 /// Commands that only observe shared state and therefore run under the
 /// shared lock. Everything else — including unknown commands — runs under
-/// the exclusive lock.
-fn isReadOnly(command: []const u8) bool {
-    return std.mem.eql(u8, command, "PING") or
+/// the exclusive lock. `INDEX ... STATUS` is the only index subcommand that
+/// is read-only; BUILD/PROBE/DROP mutate the collection.
+fn isReadOnly(line: []const u8) bool {
+    var tokens = std.mem.tokenizeScalar(u8, line, ' ');
+    const command = tokens.next() orelse return false;
+
+    if (std.mem.eql(u8, command, "PING") or
         std.mem.eql(u8, command, "LIST") or
         std.mem.eql(u8, command, "SEARCH") or
-        std.mem.eql(u8, command, "GETTEXT");
+        std.mem.eql(u8, command, "SEARCH_ANN") or
+        std.mem.eql(u8, command, "GETTEXT"))
+    {
+        return true;
+    }
+
+    if (std.mem.eql(u8, command, "INDEX")) {
+        _ = tokens.next() orelse return false; // collection handle
+        const action = tokens.next() orelse return false;
+        return std.mem.eql(u8, action, "STATUS");
+    }
+
+    return false;
 }
 
 /// Parses the next whitespace-separated token as an unsigned decimal integer.
@@ -309,6 +416,7 @@ fn writeError(out: *std.ArrayList(u8), gpa: std.mem.Allocator, err: anyerror) er
         error.UnknownCommand => "UnknownCommand",
         error.NoSuchCollection => "NoSuchCollection",
         error.NoSuchVector => "NoSuchVector",
+        error.NoSuchIndex => "NoSuchIndex",
         error.DimensionMismatch => "DimensionMismatch",
         error.ValueOutOfRange => "ValueOutOfRange",
         error.InvalidElementType => "InvalidElementType",
@@ -433,4 +541,46 @@ test "protocol: k = 0 returns all hits; empty text clears a payload" {
     // Empty collection: search succeeds with zero hits.
     try expectResponse(&s, "NEW 1 1 unsigned", "OK 1\n");
     try expectResponse(&s, "SEARCH 1 0 5", "OK 0\n");
+}
+
+test "protocol: IVF index build, status, probe, ANN search, and drop" {
+    var s = try Server.init(testing.allocator);
+    defer s.deinit(testing.allocator);
+
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+    try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+    try expectResponse(&s, "ADD 0 2 1", "OK 1\n");
+    try expectResponse(&s, "ADD 0 9 9", "OK 2\n");
+    try expectResponse(&s, "ADD 0 10 10", "OK 3\n");
+
+    try expectResponse(&s, "INDEX 0 STATUS", "OK none 0 0 0\n");
+    try expectResponse(&s, "SEARCH_ANN 0 2 5 5", "OK 2\nHIT 3 100\nHIT 2 90\n");
+
+    try expectResponse(&s, "INDEX 0 BUILD 2 2", "OK 2 2\n");
+    try expectResponse(&s, "INDEX 0 STATUS", "OK ready 2 2 4\n");
+    try expectResponse(&s, "SEARCH_ANN 0 2 5 5", "OK 2\nHIT 3 100\nHIT 2 90\n");
+
+    try expectResponse(&s, "INDEX 0 PROBE 1", "OK 1\n");
+    try expectResponse(&s, "INDEX 0 STATUS", "OK ready 2 1 4\n");
+
+    try expectResponse(&s, "ADD 0 7 7", "OK 4\n");
+    try expectResponse(&s, "INDEX 0 STATUS", "OK ready 2 1 5\n");
+    try expectResponse(&s, "DEL 0 4", "OK 4\n");
+    try expectResponse(&s, "INDEX 0 STATUS", "OK ready 2 1 4\n");
+
+    try expectResponse(&s, "INDEX 0 DROP", "OK\n");
+    try expectResponse(&s, "INDEX 0 STATUS", "OK none 0 0 0\n");
+    try expectResponse(&s, "SEARCH_ANN 0 2 5 5", "OK 2\nHIT 3 100\nHIT 2 90\n");
+
+    try expectResponse(&s, "INDEX 0 BUILD 0", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 0 BUILD 2 0", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 0 PROBE", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 0 PROBE 0", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 0 PROBE 1", "ERR NoSuchIndex\n");
+    try expectResponse(&s, "INDEX 0 NOPE", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 0", "ERR BadRequest\n");
+    try expectResponse(&s, "INDEX 9 STATUS", "ERR NoSuchCollection\n");
+    try expectResponse(&s, "SEARCH_ANN 0 0 1 2", "ERR BadRequest\n");
+    try expectResponse(&s, "SEARCH_ANN 0 1 1", "ERR DimensionMismatch\n");
+    try expectResponse(&s, "SEARCH_ANN 9 1 1 2", "ERR NoSuchCollection\n");
 }

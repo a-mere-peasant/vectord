@@ -9,6 +9,9 @@ pub const db = @import("db.zig");
 /// Typed dot-product kernels used by the search fast path.
 pub const kernels = @import("kernels.zig");
 
+/// The advisory IVF index.
+pub const ivf = @import("ivf.zig");
+
 /// The wire protocol: request interpreter and response formatting.
 pub const proto = @import("proto.zig");
 
@@ -17,6 +20,7 @@ pub const proto = @import("proto.zig");
 // skips `db.zig` entirely (the re-export above is not a reference).
 test {
     _ = @import("db.zig");
+    _ = @import("ivf.zig");
     _ = @import("kernels.zig");
     _ = @import("proto.zig");
 }

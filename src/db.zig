@@ -1,5 +1,7 @@
 const std = @import("std");
 const kernels = @import("kernels.zig");
+const ivf_mod = @import("ivf.zig");
+const Ivf = ivf_mod.Ivf;
 
 /// A collection of vectors of user-chosen integer types.
 ///
@@ -36,6 +38,34 @@ pub const Hit = struct {
     id: u64,
     score: f64,
 };
+
+/// State of a collection's advisory index.
+pub const IvfState = enum { none, ready, dirty };
+
+/// Read-only index state for the protocol layer.
+pub const IvfStatus = struct {
+    state: IvfState,
+    nlist: u32 = 0,
+    nprobe: u32 = 0,
+    indexed: usize = 0,
+};
+
+/// Result of a successful IVF build.
+pub const IvfBuild = struct {
+    nlist: u32,
+    nprobe: u32,
+};
+
+/// Upper bound on coarse centroids accepted by a build. Larger values make
+/// the coarse search expensive without meaningfully improving recall.
+pub const max_ivf_nlist: u32 = 4096;
+
+/// Training sample cap for the k-means pass. Assignment still visits every
+/// live vector, but centroids are learned from this many points.
+const ivf_sample_size: usize = 10_000;
+
+/// Number of Lloyd iterations for the initial implementation.
+const ivf_train_iterations: usize = 8;
 
 /// Sort comparator: best (highest) score first.
 fn scoreDesc(_: void, a: Hit, b: Hit) bool {
@@ -149,6 +179,11 @@ pub const Collection = struct {
     /// by the high-water mark of live vectors.
     next_id: u64 = 0,
 
+    /// Advisory IVF index. Null until `INDEX ... BUILD`; exact search never
+    /// consults it. Incremental updates happen after a vector commit and may
+    /// mark it dirty, in which case ANN search falls back to exact search.
+    ivf_index: ?Ivf = null,
+
     /// Number of live (stored) vectors. The bitmap is the tally.
     pub fn count(c: *const Collection) usize {
         return c.alive.count();
@@ -224,6 +259,8 @@ pub const Collection = struct {
     /// vectors, no text, no ids). Safe to call more than once, which is what
     /// lets the owner and `Database.deinit` both run it.
     pub fn deinit(c: *Collection, gpa: std.mem.Allocator) void {
+        if (c.ivf_index) |*idx| idx.deinit(gpa);
+        c.ivf_index = null;
         for (c.texts.items) |text| {
             if (text.len > 0) gpa.free(text);
         }
@@ -346,6 +383,11 @@ pub const Collection = struct {
         c.slot_id.items[slot] = id; // recycled slots take the new id here
         c.norms.items[slot] = norm; // ...and the new norm here
         c.next_id = id + 1;
+
+        // Post-commit only: an index update may fail, but it must never turn
+        // a successful vector add into a failure. A dirty index makes ANN
+        // search fall back to exact search until REBUILD repairs it.
+        c.indexAddSlot(gpa, id, slot);
         return id;
     }
 
@@ -373,6 +415,10 @@ pub const Collection = struct {
         const text = c.texts.items[slot];
         if (text.len > 0) gpa.free(text);
         c.texts.items[slot] = &.{};
+
+        // Post-commit index bookkeeping. Deletion is not allowed to fail; if
+        // the id is unexpectedly absent the index is marked dirty instead.
+        c.indexRemove(vector_id);
         return vector_id;
     }
 
@@ -521,6 +567,267 @@ pub const Collection = struct {
         }
 
         return top.finish();
+    }
+
+    /// Builds a fresh IVF index and swaps it in only after every allocation
+    /// and list assignment succeeds. The previous index, if any, stays usable
+    /// when the build fails.
+    ///
+    /// `nlist` and `nprobe` are optional; defaults are sqrt(live vectors) and
+    /// 8 probes respectively. Builds are synchronous and must be called under
+    /// the server's exclusive lock.
+    pub fn buildIvf(
+        c: *Collection,
+        gpa: std.mem.Allocator,
+        nlist_opt: ?u32,
+        nprobe_opt: ?u32,
+    ) CollectionError!IvfBuild {
+        const live = c.count();
+        const live_u32: u32 = @intCast(@min(live, @as(usize, std.math.maxInt(u32))));
+
+        var nlist: u32 = nlist_opt orelse blk: {
+            if (live_u32 == 0) break :blk 1;
+            const root = @sqrt(@as(f64, @floatFromInt(live_u32)));
+            var n: u32 = @intFromFloat(@ceil(root));
+            if (n == 0) n = 1;
+            break :blk n;
+        };
+        if (nlist == 0) nlist = 1;
+        if (nlist > max_ivf_nlist) nlist = max_ivf_nlist;
+        if (live_u32 > 0 and nlist > live_u32) nlist = live_u32;
+
+        const sample_count = @min(live, ivf_sample_size);
+        if (sample_count > 0 and nlist > sample_count) nlist = @intCast(sample_count);
+        if (nlist == 0) nlist = 1;
+
+        var nprobe = nprobe_opt orelse @max(1, @min(nlist, 8));
+        nprobe = @max(1, @min(nprobe, nlist));
+
+        const dims: usize = c.size;
+        var built = try Ivf.init(gpa, dims, nlist, nprobe);
+        errdefer built.deinit(gpa);
+
+        if (sample_count > 0) {
+            const sample = try gpa.alloc(f64, sample_count * dims);
+            defer gpa.free(sample);
+
+            // Deterministic evenly spread sample over live slots.
+            var stored: usize = 0;
+            var seen: usize = 0;
+            var slot: usize = 0;
+            while (slot < c.alive.bit_length and stored < sample_count) : (slot += 1) {
+                if (!c.alive.isSet(slot)) continue;
+                if (seen == (stored * live) / sample_count) {
+                    c.copySlotToF64(slot, sample[stored * dims ..][0..dims]);
+                    stored += 1;
+                }
+                seen += 1;
+            }
+            try built.train(gpa, sample[0 .. stored * c.size], stored, ivf_train_iterations);
+        }
+
+        if (live > 0) {
+            const scratch = try gpa.alloc(f64, dims);
+            defer gpa.free(scratch);
+
+            var slot: usize = 0;
+            while (slot < c.alive.bit_length) : (slot += 1) {
+                if (!c.alive.isSet(slot)) continue;
+                c.copySlotToF64(slot, scratch);
+                try built.addId(gpa, built.nearest(scratch), c.slot_id.items[slot]);
+            }
+        }
+
+        built.dirty = false;
+        if (c.ivf_index) |*old| old.deinit(gpa);
+        c.ivf_index = built;
+        return .{ .nlist = nlist, .nprobe = nprobe };
+    }
+
+    pub fn ivfStatus(c: *const Collection) IvfStatus {
+        if (c.ivf_index) |*idx| {
+            return .{
+                .state = if (idx.dirty) .dirty else .ready,
+                .nlist = idx.nlist,
+                .nprobe = idx.nprobe,
+                .indexed = idx.indexedCount(),
+            };
+        }
+        return .{ .state = .none };
+    }
+
+    pub fn dropIvf(c: *Collection, gpa: std.mem.Allocator) void {
+        if (c.ivf_index) |*idx| idx.deinit(gpa);
+        c.ivf_index = null;
+    }
+
+    /// Updates nprobe without rebuilding. Returns the effective value, or
+    /// null when the collection has no index.
+    pub fn setIvfNprobe(c: *Collection, nprobe: u32) ?u32 {
+        if (c.ivf_index) |*idx| {
+            idx.setNprobe(nprobe);
+            return idx.nprobe;
+        }
+        return null;
+    }
+
+    /// Approximate search: IVF candidates are exact-reranked through the same
+    /// typed kernel dispatch as exact search. If the index is absent or dirty,
+    /// this falls back to the unchanged exact search.
+    pub fn searchAnn(c: *const Collection, gpa: std.mem.Allocator, query: []const i256, k: u16) CollectionError![]Hit {
+        if (query.len != c.size) return error.DimensionMismatch;
+
+        if (c.ivf_index) |*idx| {
+            if (idx.dirty or k == 0) return c.search(gpa, query, k);
+
+            const query_f64 = try gpa.alloc(f64, query.len);
+            defer gpa.free(query_f64);
+            for (query, 0..) |elem, i| query_f64[i] = @floatFromInt(elem);
+
+            var candidates: std.ArrayList(u64) = .empty;
+            defer candidates.deinit(gpa);
+            try idx.gatherCandidates(gpa, query_f64, &candidates);
+            return c.searchCandidates(gpa, query, k, candidates.items);
+        }
+
+        return c.search(gpa, query, k);
+    }
+
+    /// Exact-scoring pass over an id subset. This is the only place ANN
+    /// candidates become hits. It deliberately mirrors the typed dispatch of
+    /// `search` without changing that function.
+    fn searchCandidates(
+        c: *const Collection,
+        gpa: std.mem.Allocator,
+        query: []const i256,
+        k: u16,
+        ids: []const u64,
+    ) CollectionError![]Hit {
+        var query_norm_sq: f64 = 0;
+        for (query) |elem| {
+            const f: f64 = @floatFromInt(elem);
+            query_norm_sq += f * f;
+        }
+        const query_norm = @sqrt(query_norm_sq);
+
+        if (kernels.little_endian and c.elem_size <= 2 and c.queryFits(query)) {
+            const query_bytes = try c.encodeQuery(gpa, query);
+            defer gpa.free(query_bytes);
+
+            switch (c.elem_size) {
+                1 => return if (c.signed)
+                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, i32, kernels.dotI8)
+                else
+                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, u32, kernels.dotU8),
+                2 => return if (c.signed)
+                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, i64, kernels.dotI16)
+                else
+                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, u64, kernels.dotU16),
+                else => unreachable,
+            }
+        }
+
+        return c.searchCandidatesGeneric(gpa, query, query_norm, k, ids);
+    }
+
+    fn searchCandidatesTyped(
+        c: *const Collection,
+        gpa: std.mem.Allocator,
+        query_bytes: []const u8,
+        query_norm: f64,
+        k: u16,
+        ids: []const u64,
+        comptime Acc: type,
+        comptime dot: fn ([]const u8, []const u8) Acc,
+    ) CollectionError![]Hit {
+        const want_all = k == 0;
+        const limit: usize = if (want_all) std.math.maxInt(usize) else k;
+        var top = TopK.init(gpa, limit, want_all);
+        errdefer top.deinit();
+
+        for (ids) |id| {
+            const slot: u32 = c.vector_to_slot.get(id) orelse continue;
+            if (!c.alive.isSet(slot)) continue;
+
+            if (top.worst()) |worst| {
+                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
+            }
+
+            const bytes = c.vector_bytes(slot).?;
+            const score: f64 = @floatFromInt(dot(bytes, query_bytes));
+            try top.add(.{ .id = id, .score = score });
+        }
+
+        return top.finish();
+    }
+
+    fn searchCandidatesGeneric(
+        c: *const Collection,
+        gpa: std.mem.Allocator,
+        query: []const i256,
+        query_norm: f64,
+        k: u16,
+        ids: []const u64,
+    ) CollectionError![]Hit {
+        const q = try gpa.alloc(f64, query.len);
+        defer gpa.free(q);
+        for (query, 0..) |elem, i| q[i] = @floatFromInt(elem);
+
+        const want_all = k == 0;
+        const limit: usize = if (want_all) std.math.maxInt(usize) else k;
+        var top = TopK.init(gpa, limit, want_all);
+        errdefer top.deinit();
+
+        for (ids) |id| {
+            const slot: u32 = c.vector_to_slot.get(id) orelse continue;
+            if (!c.alive.isSet(slot)) continue;
+
+            if (top.worst()) |worst| {
+                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
+            }
+
+            var score: f64 = 0;
+            var dim: usize = 0;
+            while (dim < c.size) : (dim += 1) {
+                const stored = c.get(slot, dim).?;
+                score += q[dim] * @as(f64, @floatFromInt(stored));
+            }
+            try top.add(.{ .id = id, .score = score });
+        }
+
+        return top.finish();
+    }
+
+    fn copySlotToF64(c: *const Collection, slot: usize, out: []f64) void {
+        std.debug.assert(out.len == c.size);
+        for (0..c.size) |dim| {
+            out[dim] = @floatFromInt(c.get(slot, dim).?);
+        }
+    }
+
+    /// Post-commit index update. Failure marks the index dirty and leaves the
+    /// vector committed; the caller never sees an index error.
+    fn indexAddSlot(c: *Collection, gpa: std.mem.Allocator, id: u64, slot: usize) void {
+        if (c.ivf_index) |*idx| {
+            if (idx.dirty) return;
+            const scratch = gpa.alloc(f64, @as(usize, c.size)) catch {
+                idx.dirty = true;
+                return;
+            };
+            defer gpa.free(scratch);
+
+            c.copySlotToF64(slot, scratch);
+            idx.addId(gpa, idx.nearest(scratch), id) catch {
+                idx.dirty = true;
+            };
+        }
+    }
+
+    fn indexRemove(c: *Collection, id: u64) void {
+        if (c.ivf_index) |*idx| {
+            if (idx.dirty) return;
+            if (!idx.removeId(id)) idx.dirty = true;
+        }
     }
 
     /// Whether `value` fits in this collection's declared dimension type.
@@ -989,4 +1296,102 @@ test "recycled slot refreshes its cached norm" {
     try testing.expectEqual(@as(usize, 1), top.len);
     try testing.expectEqual(big, top[0].id);
     try testing.expectEqual(@as(f64, 20000), top[0].score);
+}
+
+test "IVF index reranks candidates exactly and tracks live updates" {
+    var db = try Database.init(testing.allocator);
+    defer db.deinit(testing.allocator);
+
+    const c = try db.add_collection(testing.allocator, 1, false, 2);
+    _ = try c.add_vector(testing.allocator, &.{ 1, 2 });
+    _ = try c.add_vector(testing.allocator, &.{ 2, 1 });
+    _ = try c.add_vector(testing.allocator, &.{ 9, 9 });
+    _ = try c.add_vector(testing.allocator, &.{ 10, 10 });
+
+    const query = [_]i256{ 5, 5 };
+    const exact_before = try c.search(testing.allocator, &query, 2);
+    defer testing.allocator.free(exact_before);
+
+    const built = try c.buildIvf(testing.allocator, 2, 2);
+    try testing.expectEqual(@as(u32, 2), built.nlist);
+    try testing.expectEqual(@as(u32, 2), built.nprobe);
+
+    // With every list probed, ANN candidates are all live ids, so reranking
+    // must reproduce exact search exactly.
+    const exact_after = try c.search(testing.allocator, &query, 2);
+    defer testing.allocator.free(exact_after);
+    const ann = try c.searchAnn(testing.allocator, &query, 2);
+    defer testing.allocator.free(ann);
+    try testing.expectEqual(exact_before.len, ann.len);
+    for (exact_before, ann) |e, a| {
+        try testing.expectEqual(e.id, a.id);
+        try testing.expectEqual(e.score, a.score);
+    }
+
+    // A query that does not fit the stored element type takes the generic
+    // reranking path, which must still exact-score the candidate ids.
+    const wide_query = [_]i256{ 1000, 1000 };
+    const exact_wide = try c.search(testing.allocator, &wide_query, 2);
+    defer testing.allocator.free(exact_wide);
+    const ann_wide = try c.searchAnn(testing.allocator, &wide_query, 2);
+    defer testing.allocator.free(ann_wide);
+    try testing.expectEqual(exact_wide.len, ann_wide.len);
+    for (exact_wide, ann_wide) |e, a| {
+        try testing.expectEqual(e.id, a.id);
+        try testing.expectEqual(e.score, a.score);
+    }
+
+    var status = c.ivfStatus();
+    try testing.expectEqual(IvfState.ready, status.state);
+    try testing.expectEqual(@as(usize, 4), status.indexed);
+
+    // Incremental add and delete must keep the id lists live without changing
+    // the exact SEARCH path.
+    const new_id = try c.add_vector(testing.allocator, &.{ 7, 7 });
+    status = c.ivfStatus();
+    try testing.expectEqual(@as(usize, 5), status.indexed);
+    const one = try c.search(testing.allocator, &query, 1);
+    defer testing.allocator.free(one);
+    try testing.expectEqual(@as(u64, 3), one[0].id);
+    try testing.expect(c.has_vector(new_id));
+
+    _ = try c.delete_vector(testing.allocator, new_id);
+    status = c.ivfStatus();
+    try testing.expectEqual(@as(usize, 4), status.indexed);
+    const ann_after_delete = try c.searchAnn(testing.allocator, &query, 4);
+    defer testing.allocator.free(ann_after_delete);
+    for (ann_after_delete) |hit| try testing.expect(hit.id != new_id);
+
+    // A dirty index falls back to exact search rather than serving stale data.
+    c.ivf_index.?.dirty = true;
+    const fallback = try c.searchAnn(testing.allocator, &query, 2);
+    defer testing.allocator.free(fallback);
+    try testing.expectEqual(exact_before.len, fallback.len);
+    for (exact_before, fallback) |e, a| {
+        try testing.expectEqual(e.id, a.id);
+        try testing.expectEqual(e.score, a.score);
+    }
+}
+
+test "IVF build on an empty collection is searchable and status is coherent" {
+    var db = try Database.init(testing.allocator);
+    defer db.deinit(testing.allocator);
+
+    const c = try db.add_collection(testing.allocator, 1, true, 3);
+    try testing.expectEqual(IvfState.none, c.ivfStatus().state);
+    try testing.expect(c.setIvfNprobe(4) == null);
+
+    const built = try c.buildIvf(testing.allocator, null, null);
+    try testing.expectEqual(@as(u32, 1), built.nlist);
+    try testing.expectEqual(@as(u32, 1), built.nprobe);
+    const status = c.ivfStatus();
+    try testing.expectEqual(IvfState.ready, status.state);
+    try testing.expectEqual(@as(usize, 0), status.indexed);
+
+    const hits = try c.searchAnn(testing.allocator, &.{ 1, 2, 3 }, 5);
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(usize, 0), hits.len);
+
+    c.dropIvf(testing.allocator);
+    try testing.expectEqual(IvfState.none, c.ivfStatus().state);
 }
