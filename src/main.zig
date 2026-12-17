@@ -94,11 +94,25 @@ fn onShutdownSignal(_: posix.SIG) callconv(.c) void {
     _ = posix.system.write(shutdown_pipe[1], &byte, 1);
 }
 
-/// `vectord [socket-path]`
+fn printUsage() void {
+    std.debug.print(
+        "usage: vectord [--data-dir DIR] [--fsync] [socket-path]\n" ++
+            "  --data-dir DIR  enable snapshot + WAL persistence in DIR\n" ++
+            "  --fsync         fsync every WAL record (with --data-dir)\n" ++
+            "  socket-path     Unix socket path (default: {s})\n",
+        .{default_socket_path},
+    );
+}
+
+/// `vectord [--data-dir DIR] [--fsync] [socket-path]`
 ///
 /// Runs in the foreground on a Unix domain socket, serving the line protocol
 /// defined in `proto.zig` with one thread per connection. Commands share the
 /// database through the `proto.Server` lock.
+///
+/// With `--data-dir`, the server restores the snapshot/WAL at startup, logs
+/// every mutation, checkpoints periodically, and writes a final snapshot on
+/// graceful shutdown. Without it, the server is pure in-memory.
 ///
 /// SIGINT and SIGTERM trigger a graceful shutdown: stop accepting, wake active
 /// connections, wait for their threads, close the listener, and remove the
@@ -108,7 +122,49 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const socket_path = if (args.len > 1) args[1] else default_socket_path;
+    var socket_path: []const u8 = default_socket_path;
+    var socket_set = false;
+    var data_dir: ?[]const u8 = null;
+    var fsync = false;
+
+    var arg_i: usize = 1;
+    while (arg_i < args.len) : (arg_i += 1) {
+        const arg = args[arg_i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printUsage();
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--data-dir")) {
+            arg_i += 1;
+            if (arg_i >= args.len) {
+                printUsage();
+                std.process.exit(2);
+            }
+            data_dir = args[arg_i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--fsync")) {
+            fsync = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            std.debug.print("vectord: unknown option {s}\n", .{arg});
+            printUsage();
+            std.process.exit(2);
+        }
+        if (socket_set) {
+            std.debug.print("vectord: unexpected argument {s}\n", .{arg});
+            printUsage();
+            std.process.exit(2);
+        }
+        socket_path = arg;
+        socket_set = true;
+    }
+    if (fsync and data_dir == null) {
+        std.debug.print("vectord: --fsync requires --data-dir\n", .{});
+        printUsage();
+        std.process.exit(2);
+    }
 
     // Self-pipe: the signal handler writes, the accept loop polls the read end.
     // The write end is deliberately left blocking; only INT/TERM use it and a
@@ -128,7 +184,17 @@ pub fn main(init: std.process.Init) !void {
     posix.sigaction(.INT, &signal_action, null);
     posix.sigaction(.TERM, &signal_action, null);
 
-    var server = try vectord.proto.Server.init(gpa);
+    var server = if (data_dir) |dir| blk: {
+        const persistent = vectord.proto.Server.initPersistent(gpa, io, dir, .{ .fsync = fsync }) catch |err| {
+            std.debug.print("vectord: could not open data dir {s}: {s}\n", .{ dir, @errorName(err) });
+            std.process.exit(1);
+        };
+        std.debug.print(
+            "vectord: persistence enabled at {s}{s}\n",
+            .{ dir, if (fsync) " (fsync every record)" else "" },
+        );
+        break :blk persistent;
+    } else try vectord.proto.Server.init(gpa);
     defer server.deinit(gpa);
 
     var connections = ConnectionSet.init(io);

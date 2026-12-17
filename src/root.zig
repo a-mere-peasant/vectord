@@ -15,6 +15,9 @@ pub const ivf = @import("ivf.zig");
 /// The wire protocol: request interpreter and response formatting.
 pub const proto = @import("proto.zig");
 
+/// Optional snapshot + WAL persistence.
+pub const store = @import("store.zig");
+
 // Importing the file from a `test` block makes `zig build test` analyze it,
 // so the database unit tests actually run. Without this, the lazy analyzer
 // skips `db.zig` entirely (the re-export above is not a reference).
@@ -23,4 +26,5 @@ test {
     _ = @import("ivf.zig");
     _ = @import("kernels.zig");
     _ = @import("proto.zig");
+    _ = @import("store.zig");
 }

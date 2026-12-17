@@ -1,8 +1,9 @@
 # vectord
 
-An in-memory integer-vector database daemon. It stores vectors of 1–32 byte
-signed or unsigned dimensions, indexes them by dot product, and speaks a small
-line-based protocol over a Unix domain socket.
+An in-memory integer-vector database daemon with optional snapshot + WAL
+persistence. It stores vectors of 1–32 byte signed or unsigned dimensions,
+indexes them by dot product, and speaks a small line-based protocol over a Unix
+domain socket.
 
 - Exact brute-force search with cached norms and Cauchy–Schwarz pruning.
 - Typed SIMD dot products for 1- and 2-byte dimensions, with exact integer
@@ -13,7 +14,8 @@ line-based protocol over a Unix domain socket.
 - Stable public vector ids; deleted slots are recycled internally, ids are not.
 - Per-vector text payloads.
 - Multiple collections, thread-per-connection, shared/exclusive locking.
-- In-memory only: no persistence, no replication.
+- Optional snapshot + WAL persistence (`--data-dir`); see [Persistence](#persistence).
+- No replication or multi-command transactions.
 
 ## Build
 
@@ -28,7 +30,7 @@ zig build test                  # run the test suite
 ## Run
 
 ```sh
-./zig-out/bin/vectord [socket-path]
+./zig-out/bin/vectord [--data-dir DIR] [--fsync] [socket-path]
 ```
 
 The socket path defaults to `/tmp/vectord.sock`. The daemon runs in the
@@ -36,11 +38,12 @@ foreground and serves one thread per connection. A stale socket file from a
 previous run is removed at startup.
 
 `Ctrl-C` (`SIGINT`) or `SIGTERM` triggers a graceful shutdown: the daemon stops
-accepting connections, wakes and waits for active clients, removes the socket
-file, and exits cleanly.
+accepting connections, wakes and waits for active clients, checkpoints
+persistent state, removes the socket file, and exits cleanly.
 
 ```sh
 zig build run -- /tmp/vectord.sock
+zig build run -- --data-dir /var/lib/vectord /tmp/vectord.sock
 ```
 
 Talk to it with any Unix-socket client, for example `socat`:
@@ -57,6 +60,39 @@ ADD 0 5 6
 SETTEXT 0 1 hello world
 SEARCH 0 2 5 6
 ```
+
+## Persistence
+
+Persistence is opt-in. Pass `--data-dir DIR` to enable it; the directory is
+created if needed and holds two files:
+
+- `snapshot.bin` — an atomic, checksummed copy of live collections, vector
+  bytes, public ids, next-id counters, text payloads, and dropped handle slots.
+- `wal.log` — a checksummed, length-prefixed write-ahead log of mutations since
+  the last snapshot.
+
+Every state-changing protocol command (`NEW`, `ADD`, `DEL`, `SETTEXT`, `DROP`)
+is appended to the WAL before its success response. On startup the daemon loads
+the snapshot and replays WAL records with a higher sequence number. A partial
+or corrupt tail from an interrupted write is truncated. A snapshot is written
+on graceful shutdown and whenever the WAL reaches 64 MiB; the WAL is then
+truncated. A crash between snapshot replacement and WAL truncation is safe
+because the snapshot records the last applied sequence number.
+
+Handles, vector ids, tombstones (ids are never reused), empty collections, and
+text payloads survive restarts. The advisory IVF index is **not** persisted:
+after a restart `INDEX ... STATUS` reports `none` and `SEARCH_ANN` falls back to
+exact search until you rebuild it.
+
+By default WAL records are written to the operating system page cache, which
+survives a process crash (`SIGKILL`, panic) but not necessarily a power loss.
+Add `--fsync` to fsync every WAL record for power-loss durability; this trades
+write throughput for durability. Graceful shutdown always fsyncs the final
+snapshot.
+
+There are no cross-command transactions, no replication, and no built-in
+backup command: stop the daemon and copy the data directory if you need a
+consistent external backup.
 
 ## Protocol
 
@@ -101,7 +137,8 @@ vectors. This is a baseline for dot-product data with similar norms; collections
 with very different norms may need larger `nprobe` or a metric-aware partition.
 Use `STATUS` to see whether the index is `ready` or `dirty`; a dirty index is
 repaired by rebuilding it. `DEL` and `ADD` update a ready index after the
-vector commit succeeds.
+vector commit succeeds. The index is rebuildable advisory state and is not
+included in snapshots or the WAL.
 
 `LIST` lines have the form:
 

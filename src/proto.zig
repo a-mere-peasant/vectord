@@ -25,6 +25,9 @@
 //! Notes:
 //!  * SEARCH is always exact. SEARCH_ANN uses the IVF index when ready and
 //!    falls back to exact search when there is no index or it is dirty.
+//!  * With persistence enabled, state-changing commands (`NEW`, `ADD`, `DEL`,
+//!    `SETTEXT`, `DROP`) are logged to the WAL before returning success. The
+//!    advisory IVF index is not persisted; rebuild it after a restart.
 //!  * `k == 0` in SEARCH means "all live vectors"; hits are best-first.
 //!  * `HIT <id> <score>` is followed by the vector's text, if it has one.
 //!  * SETTEXT takes the rest of the line verbatim (it may contain spaces).
@@ -36,6 +39,7 @@
 
 const std = @import("std");
 const db = @import("db.zig");
+const store_mod = @import("store.zig");
 
 /// Longest accepted request line. Longer lines are rejected as `BadRequest`
 /// rather than buffered without bound.
@@ -51,6 +55,8 @@ const CommandError = db.CollectionError || error{
     NoSuchCollection,
     NoSuchVector,
     NoSuchIndex,
+    PersistenceFailed,
+    CorruptPersistence,
 };
 
 /// One connection's command interpreter and the state behind it.
@@ -70,6 +76,9 @@ pub const Server = struct {
     /// shared, every mutation holds it exclusively.
     lock: std.Io.RwLock = .init,
 
+    /// Optional snapshot + WAL persistence. Null means pure in-memory mode.
+    store: ?store_mod.Store = null,
+
     pub fn init(gpa: std.mem.Allocator) db.DBCreationError!Server {
         var database = try db.Database.init(gpa);
         errdefer database.deinit(gpa);
@@ -77,9 +86,52 @@ pub const Server = struct {
         return .{ .db = database, .live = live, .lock = .init };
     }
 
+    /// Creates a server backed by `data_dir`. Existing state is restored from
+    /// its snapshot and WAL before the server starts accepting clients.
+    pub fn initPersistent(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        data_dir: []const u8,
+        options: store_mod.Options,
+    ) !Server {
+        var database = try db.Database.init(gpa);
+        errdefer database.deinit(gpa);
+        var live = try std.ArrayList(bool).initCapacity(gpa, db.Database.initial_collection_capacity);
+        errdefer live.deinit(gpa);
+
+        const st = try store_mod.Store.init(gpa, io, data_dir, &database, &live, options);
+        return .{ .db = database, .live = live, .lock = .init, .store = st };
+    }
+
     pub fn deinit(s: *Server, gpa: std.mem.Allocator) void {
+        if (s.store) |*st| {
+            st.checkpoint(&s.db, s.live.items) catch |err| {
+                std.debug.print("vectord: final checkpoint failed: {s}\n", .{@errorName(err)});
+            };
+            st.deinit(gpa);
+            s.store = null;
+        }
         s.live.deinit(gpa);
         s.db.deinit(gpa);
+    }
+
+    /// A failed WAL write leaves memory possibly ahead of disk; stop accepting
+    /// further state mutations instead of diverging further.
+    fn ensurePersistReady(s: *Server) CommandError!void {
+        if (s.store) |*st| {
+            if (st.failed) return error.PersistenceFailed;
+        }
+    }
+
+    /// Summarize the WAL after a committed mutation. Checkpoint failures do
+    /// not fail the command: the WAL record is already durable/queued.
+    fn maybeCompact(s: *Server) void {
+        if (s.store) |*st| {
+            if (!st.shouldCompact()) return;
+            st.checkpoint(&s.db, s.live.items) catch |err| {
+                std.debug.print("vectord: periodic checkpoint failed: {s}\n", .{@errorName(err)});
+            };
+        }
     }
 
     /// Interprets one request line and appends the response bytes to `out`.
@@ -122,6 +174,7 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "NEW")) {
+            try s.ensurePersistReady();
             const dims_tok = tokens.next() orelse return error.BadRequest;
             const elem_tok = tokens.next() orelse return error.BadRequest;
             const signed_tok = tokens.next() orelse return error.BadRequest;
@@ -144,6 +197,10 @@ pub const Server = struct {
             s.live.appendAssumeCapacity(true);
 
             const handle = s.live.items.len - 1;
+            if (s.store) |*st| {
+                try st.logNewCollection(gpa, @intCast(handle), dims, elem_size, signed);
+            }
+            s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{handle});
             return;
         }
@@ -171,6 +228,7 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "ADD")) {
+            try s.ensurePersistReady();
             const handle = try nextU64(&tokens);
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
@@ -179,11 +237,17 @@ pub const Server = struct {
             try parseValues(gpa, &tokens, &values);
 
             const id = try c.add_vector(gpa, values.items);
+            if (s.store) |*st| {
+                const raw = c.vectorBytesById(id) orelse return error.PersistenceFailed;
+                try st.logAddVector(gpa, @intCast(handle), id, raw);
+            }
+            s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{id});
             return;
         }
 
         if (std.mem.eql(u8, command, "DEL")) {
+            try s.ensurePersistReady();
             const handle = try nextU64(&tokens);
             const vector_id = try nextU64(&tokens);
             const c = s.collection(handle) orelse return error.NoSuchCollection;
@@ -192,6 +256,10 @@ pub const Server = struct {
                 error.DoesNotExist => return error.NoSuchVector,
                 else => return err,
             };
+            if (s.store) |*st| {
+                try st.logDeleteVector(gpa, @intCast(handle), vector_id);
+            }
+            s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{vector_id});
             return;
         }
@@ -306,6 +374,7 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "SETTEXT")) {
+            try s.ensurePersistReady();
             // Text is the rest of the line, so it is parsed by hand rather
             // than by the whitespace tokenizer.
             const rest = std.mem.trimStart(u8, line[command.len..], " ");
@@ -323,6 +392,10 @@ pub const Server = struct {
                 error.DoesNotExist => return error.NoSuchVector,
                 else => return err,
             };
+            if (s.store) |*st| {
+                try st.logSetText(gpa, @intCast(handle), vector_id, text);
+            }
+            s.maybeCompact();
             try out.appendSlice(gpa, "OK\n");
             return;
         }
@@ -345,12 +418,17 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "DROP")) {
+            try s.ensurePersistReady();
             const handle = try nextU64(&tokens);
             if (tokens.next() != null) return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
             c.deinit(gpa);
             s.live.items[@intCast(handle)] = false;
+            if (s.store) |*st| {
+                try st.logDropCollection(gpa, @intCast(handle));
+            }
+            s.maybeCompact();
             try out.appendSlice(gpa, "OK\n");
             return;
         }
@@ -583,4 +661,122 @@ test "protocol: IVF index build, status, probe, ANN search, and drop" {
     try expectResponse(&s, "SEARCH_ANN 0 0 1 2", "ERR BadRequest\n");
     try expectResponse(&s, "SEARCH_ANN 0 1 1", "ERR DimensionMismatch\n");
     try expectResponse(&s, "SEARCH_ANN 9 1 1 2", "ERR NoSuchCollection\n");
+}
+
+fn testDataDir(tmp: *std.testing.TmpDir) ![]u8 {
+    return std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/data", .{tmp.sub_path});
+}
+
+fn abandonPersistentServer(s: *Server) void {
+    if (s.store) |*st| {
+        st.deinit(testing.allocator);
+        s.store = null;
+    }
+    s.live.deinit(testing.allocator);
+    s.db.deinit(testing.allocator);
+}
+
+test "persistence: graceful restart restores handles, ids, text, and empty collections" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        defer s.deinit(testing.allocator);
+
+        try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+        try expectResponse(&s, "ADD 0 3 4", "OK 0\n");
+        try expectResponse(&s, "SETTEXT 0 0 alpha beta", "OK\n");
+        try expectResponse(&s, "ADD 0 1 2", "OK 1\n");
+        try expectResponse(&s, "DEL 0 1", "OK 1\n");
+        try expectResponse(&s, "ADD 0 5 6", "OK 2\n");
+        try expectResponse(&s, "SETTEXT 0 2 omega", "OK\n");
+        try expectResponse(&s, "DROP 0", "OK\n");
+
+        try expectResponse(&s, "NEW 2 2 signed", "OK 1\n");
+        try expectResponse(&s, "ADD 1 -1 2", "OK 0\n");
+        try expectResponse(&s, "SETTEXT 1 0 neg", "OK\n");
+        try expectResponse(&s, "INDEX 1 BUILD 1 1", "OK 1 1\n");
+
+        try expectResponse(&s, "NEW 1 1 unsigned", "OK 2\n");
+    }
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        defer s.deinit(testing.allocator);
+
+        try expectResponse(&s, "LIST", "OK 2\nCOLLECTION 1 2 2 signed 1\nCOLLECTION 2 1 1 unsigned 0\n");
+        try expectResponse(&s, "SEARCH 1 10 -1 2", "OK 1\nHIT 0 5 neg\n");
+        try expectResponse(&s, "GETTEXT 0 0", "ERR NoSuchCollection\n");
+        try expectResponse(&s, "GETTEXT 1 0", "OK neg\n");
+        try expectResponse(&s, "SEARCH_ANN 1 10 -1 2", "OK 1\nHIT 0 5 neg\n");
+
+        // The advisory index is not persisted; ANN fell back to exact above.
+        try expectResponse(&s, "INDEX 1 STATUS", "OK none 0 0 0\n");
+
+        // Vector ids and lifetime collection handles keep advancing.
+        try expectResponse(&s, "ADD 1 3 4", "OK 1\n");
+        try expectResponse(&s, "ADD 2 7", "OK 0\n");
+        try expectResponse(&s, "NEW 2 1 unsigned", "OK 3\n");
+        try expectResponse(&s, "ADD 3 8 9", "OK 0\n");
+    }
+}
+
+test "persistence: WAL replay recovers mutations and ignores a torn tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+        try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+        try expectResponse(&s, "ADD 0 3 4", "OK 1\n");
+        try expectResponse(&s, "SETTEXT 0 0 first", "OK\n");
+        try expectResponse(&s, "DEL 0 0", "OK 0\n");
+        try expectResponse(&s, "ADD 0 5 6", "OK 2\n");
+        try expectResponse(&s, "SETTEXT 0 2 second", "OK\n");
+
+        try expectResponse(&s, "NEW 1 1 unsigned", "OK 1\n");
+        try expectResponse(&s, "ADD 1 9", "OK 0\n");
+        try expectResponse(&s, "DROP 1", "OK\n");
+        try expectResponse(&s, "NEW 2 1 unsigned", "OK 2\n");
+
+        // Simulate a crash: close files without writing a snapshot.
+        abandonPersistentServer(&s);
+    }
+
+    // Append a torn final record. Startup must recover the valid prefix.
+    const wal_path = try std.fmt.allocPrint(testing.allocator, "{s}/wal.log", .{data_dir});
+    defer testing.allocator.free(wal_path);
+    {
+        const wal = try std.Io.Dir.cwd().openFile(testing.io, wal_path, .{ .mode = .read_write });
+        defer wal.close(testing.io);
+        const len = try wal.length(testing.io);
+        try wal.writePositionalAll(testing.io, "torn-wal-tail", len);
+    }
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        defer s.deinit(testing.allocator);
+
+        try expectResponse(&s, "LIST", "OK 2\nCOLLECTION 0 2 1 unsigned 2\nCOLLECTION 2 2 1 unsigned 0\n");
+        try expectResponse(&s, "SEARCH 0 10 5 6", "OK 2\nHIT 2 61 second\nHIT 1 39\n");
+        try expectResponse(&s, "GETTEXT 0 0", "ERR NoSuchVector\n");
+        try expectResponse(&s, "GETTEXT 0 2", "OK second\n");
+        try expectResponse(&s, "ADD 0 7 8", "OK 3\n");
+        try expectResponse(&s, "ADD 2 4 5", "OK 0\n");
+        try expectResponse(&s, "NEW 1 1 unsigned", "OK 3\n");
+
+        // The torn suffix was truncated; only valid WAL bytes remain.
+        const wal = try std.Io.Dir.cwd().openFile(testing.io, wal_path, .{});
+        defer wal.close(testing.io);
+        var wal_reader = wal.reader(testing.io, &.{});
+        const data = try wal_reader.interface.allocRemaining(testing.allocator, .unlimited);
+        defer testing.allocator.free(data);
+        try testing.expect(std.mem.indexOf(u8, data, "torn-wal-tail") == null);
+    }
 }

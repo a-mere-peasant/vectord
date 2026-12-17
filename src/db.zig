@@ -98,6 +98,24 @@ fn writeElementLE(dst: []u8, value: i256, elem_size: u8) void {
     }
 }
 
+/// Decodes one element from its little-endian stored bytes, sign- or
+/// zero-extending it into `i256`.
+fn decodeElementLE(bytes: []const u8, signed: bool) i256 {
+    var raw: u256 = 0;
+    for (bytes, 0..) |byte, i| {
+        raw |= @as(u256, byte) << @intCast(8 * i);
+    }
+
+    const bits: u32 = @as(u32, @intCast(bytes.len)) * 8;
+    if (signed) {
+        const sign_bit: u256 = @as(u256, 1) << @as(u8, @intCast(bits - 1));
+        if (raw & sign_bit != 0 and bits < 256) {
+            raw |= @as(u256, std.math.maxInt(u256)) << @as(u8, @intCast(bits));
+        }
+    }
+    return @bitCast(raw);
+}
+
 /// Shared top-k buffer for both the typed and the generic search paths.
 const TopK = struct {
     gpa: std.mem.Allocator,
@@ -204,21 +222,17 @@ pub const Collection = struct {
     pub fn get(c: *const Collection, slot: usize, dim: usize) ?i256 {
         if (dim >= c.size) return null;
         const bytes = c.vector_bytes(slot) orelse return null;
-
         const start = dim * c.elem_size;
-        var raw: u256 = 0;
-        for (bytes[start..][0..c.elem_size], 0..) |byte, i| {
-            raw |= @as(u256, byte) << @intCast(8 * i);
-        }
+        return decodeElementLE(bytes[start..][0..c.elem_size], c.signed);
+    }
 
-        const bits: u32 = @as(u32, c.elem_size) * 8;
-        if (c.signed) {
-            const sign_bit: u256 = @as(u256, 1) << @as(u8, @intCast(bits - 1));
-            if (raw & sign_bit != 0 and bits < 256) {
-                raw |= @as(u256, std.math.maxInt(u256)) << @as(u8, @intCast(bits));
-            }
-        }
-        return @bitCast(raw);
+    /// Returns the stored bytes for the live vector with `vector_id`, or null
+    /// if that id is unknown or tombstoned.
+    pub fn vectorBytesById(c: *const Collection, vector_id: u64) ?[]const u8 {
+        const slot = c.vector_to_slot.get(vector_id) orelse return null;
+        if (!c.alive.isSet(slot)) return null;
+        const bytes = c.vector_bytes(slot) orelse return null;
+        return bytes;
     }
 
     /// Attaches `text` to the vector with `vector_id`, replacing any previous
@@ -389,6 +403,59 @@ pub const Collection = struct {
         // search fall back to exact search until REBUILD repairs it.
         c.indexAddSlot(gpa, id, slot);
         return id;
+    }
+
+    /// Restores a live vector from persisted raw bytes and text. This is a
+    /// low-level recovery hook: it appends a fresh internal slot for an
+    /// explicit public id and does not change `next_id` or update the IVF
+    /// index. The persistence loader is responsible for validating ids and
+    /// restoring `next_id` after the collection is complete.
+    pub fn restore_vector(
+        c: *Collection,
+        gpa: std.mem.Allocator,
+        vector_id: u64,
+        raw: []const u8,
+        text: []const u8,
+    ) CollectionError!void {
+        const stride: usize = @as(usize, c.size) * c.elem_size;
+        if (raw.len != stride) return error.DimensionMismatch;
+        if (c.has_vector(vector_id)) return error.DoesNotExist;
+
+        var norm_sq: f64 = 0;
+        for (0..c.size) |dim| {
+            const value = decodeElementLE(raw[dim * c.elem_size ..][0..c.elem_size], c.signed);
+            const f: f64 = @floatFromInt(value);
+            norm_sq += f * f;
+        }
+        const norm = @sqrt(norm_sq);
+
+        var text_copy: []u8 = &.{};
+        if (text.len > 0) text_copy = try gpa.dupe(u8, text);
+        errdefer if (text_copy.len > 0) gpa.free(text_copy);
+
+        const slot: u32 = @intCast(c.slot_offset.items.len);
+        const start: usize = c.dims.items.len;
+
+        errdefer {
+            _ = c.vector_to_slot.remove(vector_id);
+            c.dims.shrinkRetainingCapacity(start);
+            c.slot_id.shrinkRetainingCapacity(slot);
+            c.slot_offset.shrinkRetainingCapacity(slot);
+            c.texts.shrinkRetainingCapacity(slot);
+            c.norms.shrinkRetainingCapacity(slot);
+            c.alive.resize(gpa, slot, false) catch unreachable;
+        }
+
+        try c.alive.resize(gpa, @as(usize, slot) + 1, false);
+        try c.slot_offset.append(gpa, @intCast(start));
+        try c.slot_id.append(gpa, vector_id);
+        try c.texts.append(gpa, text_copy);
+        try c.norms.append(gpa, norm);
+        try c.dims.resize(gpa, start + stride);
+        try c.vector_to_slot.put(gpa, vector_id, slot);
+
+        @memcpy(c.dims.items[start..][0..stride], raw);
+        c.alive.set(slot);
     }
 
     /// Deletes the vector with `vector_id`, returning that id.
