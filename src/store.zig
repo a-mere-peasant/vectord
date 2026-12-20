@@ -16,10 +16,12 @@
 //! and `SEARCH_ANN` already falls back to exact search when no index exists.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const db = @import("db.zig");
 
 const snapshot_name = "snapshot.bin";
 const wal_name = "wal.log";
+const lock_name = "LOCK";
 const snapshot_magic = [8]u8{ 'V', 'E', 'C', 'T', 'D', 'B', '0', '1' };
 const snapshot_version: u32 = 1;
 const wal_header_len: usize = 16;
@@ -32,10 +34,18 @@ const record_delete_vector: u8 = 3;
 const record_set_text: u8 = 4;
 const record_drop_collection: u8 = 5;
 
+/// Errors possible while opening or recovering a data directory.
 pub const StoreError = error{
     OutOfMemory,
     PersistenceFailed,
     CorruptPersistence,
+    DataDirLocked,
+};
+
+/// Errors possible after startup for a normal persisted mutation/checkpoint.
+pub const StoreWriteError = error{
+    OutOfMemory,
+    PersistenceFailed,
 };
 
 pub const Options = struct {
@@ -63,6 +73,7 @@ const SnapshotWriter = struct {
 pub const Store = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    lock_file: std.Io.File,
     wal_file: std.Io.File,
     wal_offset: u64 = 0,
     last_seq: u64 = 0,
@@ -84,12 +95,28 @@ pub const Store = struct {
         if (data_dir.len == 0) return error.PersistenceFailed;
 
         const cwd = std.Io.Dir.cwd();
-        var dir = cwd.createDirPathOpen(io, data_dir, .{}) catch return error.PersistenceFailed;
+        // `iterate` avoids O_PATH on Linux, so the handle can be fsynced after
+        // snapshot replacement.
+        var dir = cwd.createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } }) catch return error.PersistenceFailed;
         errdefer dir.close(io);
+
+        // Hold an exclusive advisory lock for the lifetime of the store. The
+        // OS releases it on exit, so a stale LOCK file after a crash is fine.
+        const lock_file = dir.createFile(io, lock_name, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.WouldBlock => return error.DataDirLocked,
+            else => return error.PersistenceFailed,
+        };
+        errdefer lock_file.close(io);
 
         var self: Store = .{
             .io = io,
             .dir = dir,
+            .lock_file = lock_file,
             .wal_file = undefined,
             .sync_each = options.fsync,
         };
@@ -116,6 +143,7 @@ pub const Store = struct {
         self.payload.deinit(gpa);
         self.record.deinit(gpa);
         self.wal_file.close(self.io);
+        self.lock_file.close(self.io);
         self.dir.close(self.io);
         self.* = undefined;
     }
@@ -131,7 +159,7 @@ pub const Store = struct {
         dims: u16,
         elem_size: u8,
         signed: bool,
-    ) StoreError!void {
+    ) StoreWriteError!void {
         self.payload.clearRetainingCapacity();
         self.payload.append(gpa, record_new_collection) catch return error.OutOfMemory;
         try self.payloadInt(gpa, u32, handle);
@@ -147,7 +175,7 @@ pub const Store = struct {
         handle: u32,
         id: u64,
         raw: []const u8,
-    ) StoreError!void {
+    ) StoreWriteError!void {
         if (1 + 4 + 8 + raw.len > wal_max_payload) return error.PersistenceFailed;
         self.payload.clearRetainingCapacity();
         self.payload.append(gpa, record_add_vector) catch return error.OutOfMemory;
@@ -162,7 +190,7 @@ pub const Store = struct {
         gpa: std.mem.Allocator,
         handle: u32,
         id: u64,
-    ) StoreError!void {
+    ) StoreWriteError!void {
         self.payload.clearRetainingCapacity();
         self.payload.append(gpa, record_delete_vector) catch return error.OutOfMemory;
         try self.payloadInt(gpa, u32, handle);
@@ -176,7 +204,7 @@ pub const Store = struct {
         handle: u32,
         id: u64,
         text: []const u8,
-    ) StoreError!void {
+    ) StoreWriteError!void {
         if (text.len > std.math.maxInt(u32)) return error.PersistenceFailed;
         if (1 + 4 + 8 + 4 + text.len > wal_max_payload) return error.PersistenceFailed;
         self.payload.clearRetainingCapacity();
@@ -192,7 +220,7 @@ pub const Store = struct {
         self: *Store,
         gpa: std.mem.Allocator,
         handle: u32,
-    ) StoreError!void {
+    ) StoreWriteError!void {
         self.payload.clearRetainingCapacity();
         self.payload.append(gpa, record_drop_collection) catch return error.OutOfMemory;
         try self.payloadInt(gpa, u32, handle);
@@ -207,21 +235,40 @@ pub const Store = struct {
         self: *Store,
         database: *const db.Database,
         live: []const bool,
-    ) StoreError!void {
+    ) StoreWriteError!void {
+        // The snapshot (including its parent-directory fsync) must be durable
+        // before the WAL can be discarded.
         self.writeSnapshotFile(database, live) catch return error.PersistenceFailed;
-        self.wal_file.setLength(self.io, 0) catch return error.PersistenceFailed;
+        self.wal_file.setLength(self.io, 0) catch {
+            self.failed = true;
+            return error.PersistenceFailed;
+        };
+        self.wal_file.sync(self.io) catch {
+            self.failed = true;
+            return error.PersistenceFailed;
+        };
         self.wal_offset = 0;
-        if (self.sync_each) self.wal_file.sync(self.io) catch return error.PersistenceFailed;
         self.failed = false;
     }
 
-    fn payloadInt(self: *Store, gpa: std.mem.Allocator, comptime T: type, value: T) StoreError!void {
+    fn syncDir(self: *const Store) StoreWriteError!void {
+        if (builtin.os.tag == .windows) return;
+        while (true) {
+            switch (std.posix.errno(std.posix.system.fsync(self.dir.handle))) {
+                .SUCCESS => return,
+                .INTR => continue,
+                else => return error.PersistenceFailed,
+            }
+        }
+    }
+
+    fn payloadInt(self: *Store, gpa: std.mem.Allocator, comptime T: type, value: T) StoreWriteError!void {
         var buf: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &buf, value, .little);
         self.payload.appendSlice(gpa, &buf) catch return error.OutOfMemory;
     }
 
-    fn appendRecord(self: *Store, gpa: std.mem.Allocator, payload: []const u8) StoreError!void {
+    fn appendRecord(self: *Store, gpa: std.mem.Allocator, payload: []const u8) StoreWriteError!void {
         if (self.failed) return error.PersistenceFailed;
         if (payload.len == 0 or payload.len > wal_max_payload) return error.PersistenceFailed;
         const seq = self.last_seq + 1;
@@ -322,6 +369,13 @@ pub const Store = struct {
         if (signed_byte > 1) return error.CorruptPersistence;
         const next_id = r.takeInt(u64, .little) catch return error.CorruptPersistence;
         const count = r.takeInt(u64, .little) catch return error.CorruptPersistence;
+        if (count > next_id) return error.CorruptPersistence;
+
+        const stride: usize = @as(usize, @intCast(dims_u16)) * elem_size;
+        const min_record_len = 8 + stride + 4; // id + raw bytes + text length
+        if (count > @as(u64, @intCast(r.bufferedLen() / min_record_len))) {
+            return error.CorruptPersistence;
+        }
 
         const c = database.add_collection(gpa, elem_size, signed_byte == 1, @intCast(dims_u16)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -329,7 +383,6 @@ pub const Store = struct {
         };
         try live.append(gpa, true);
 
-        const stride: usize = @as(usize, @intCast(dims_u16)) * elem_size;
         const raw_buf = gpa.alloc(u8, stride) catch return error.OutOfMemory;
         defer gpa.free(raw_buf);
 
@@ -340,6 +393,7 @@ pub const Store = struct {
             r.readSliceAll(raw_buf) catch return error.CorruptPersistence;
 
             const text_len = r.takeInt(u32, .little) catch return error.CorruptPersistence;
+            if (text_len > r.bufferedLen()) return error.CorruptPersistence;
             var text_buf: []u8 = &.{};
             if (text_len > 0) {
                 text_buf = gpa.alloc(u8, text_len) catch return error.OutOfMemory;
@@ -407,6 +461,7 @@ pub const Store = struct {
 
         if (file_len != valid_end) {
             self.wal_file.setLength(self.io, valid_end) catch return error.PersistenceFailed;
+            self.wal_file.sync(self.io) catch return error.PersistenceFailed;
         }
         self.wal_offset = valid_end;
     }
@@ -553,5 +608,6 @@ pub const Store = struct {
         try file_writer.interface.flush();
         try atomic.file.sync(self.io);
         try atomic.replace(self.io);
+        try self.syncDir();
     }
 };

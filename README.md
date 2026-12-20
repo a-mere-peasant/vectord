@@ -64,20 +64,29 @@ SEARCH 0 2 5 6
 ## Persistence
 
 Persistence is opt-in. Pass `--data-dir DIR` to enable it; the directory is
-created if needed and holds two files:
+created if needed and holds three files:
 
 - `snapshot.bin` — an atomic, checksummed copy of live collections, vector
   bytes, public ids, next-id counters, text payloads, and dropped handle slots.
 - `wal.log` — a checksummed, length-prefixed write-ahead log of mutations since
   the last snapshot.
+- `LOCK` — an advisory process lock. Only one daemon can use a data directory at
+  a time; the lock is released by the OS on exit, so a leftover `LOCK` file
+  after a crash does not block restart.
 
 Every state-changing protocol command (`NEW`, `ADD`, `DEL`, `SETTEXT`, `DROP`)
 is appended to the WAL before its success response. On startup the daemon loads
 the snapshot and replays WAL records with a higher sequence number. A partial
 or corrupt tail from an interrupted write is truncated. A snapshot is written
 on graceful shutdown and whenever the WAL reaches 64 MiB; the WAL is then
-truncated. A crash between snapshot replacement and WAL truncation is safe
-because the snapshot records the last applied sequence number.
+truncated. Snapshot replacement fsyncs the snapshot and the data directory
+before the WAL is truncated, and the WAL truncation is always fsynced. A crash
+between snapshot replacement and WAL truncation is safe because the snapshot
+records the last applied sequence number.
+
+A corrupt snapshot, a WAL sequence gap, or invalid persisted state fails
+startup instead of loading partial state. Snapshot lengths are validated before
+allocation, and torn WAL tails are truncated on recovery.
 
 Handles, vector ids, tombstones (ids are never reused), empty collections, and
 text payloads survive restarts. The advisory IVF index is **not** persisted:
@@ -165,6 +174,9 @@ COLLECTION <handle> <dims> <elem_bytes> <signed|unsigned> <count>
 - Request line: 64 KiB.
 
 ## Stress test
+
+Benchmark graphs comparing the original scalar engine, typed SIMD, and IVF are
+in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 The benchmark adds vectors in milestones and reports add/search latency, hit
 validation, and daemon RSS:

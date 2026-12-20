@@ -186,7 +186,10 @@ pub fn main(init: std.process.Init) !void {
 
     var server = if (data_dir) |dir| blk: {
         const persistent = vectord.proto.Server.initPersistent(gpa, io, dir, .{ .fsync = fsync }) catch |err| {
-            std.debug.print("vectord: could not open data dir {s}: {s}\n", .{ dir, @errorName(err) });
+            switch (err) {
+                error.DataDirLocked => std.debug.print("vectord: data dir {s} is already in use by another process\n", .{dir}),
+                else => std.debug.print("vectord: could not open data dir {s}: {s}\n", .{ dir, @errorName(err) }),
+            }
             std.process.exit(1);
         };
         std.debug.print(

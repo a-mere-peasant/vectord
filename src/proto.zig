@@ -676,6 +676,155 @@ fn abandonPersistentServer(s: *Server) void {
     s.db.deinit(testing.allocator);
 }
 
+fn appendIntLe(list: *std.ArrayList(u8), comptime T: type, value: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, value, .little);
+    try list.appendSlice(testing.allocator, &buf);
+}
+
+test "persistence: data dir lock is exclusive and stale lock reopens" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    var first = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+    try expectResponse(&first, "NEW 1 1 unsigned", "OK 0\n");
+    try expectResponse(&first, "ADD 0 7", "OK 0\n");
+
+    try testing.expectError(
+        error.DataDirLocked,
+        Server.initPersistent(testing.allocator, testing.io, data_dir, .{}),
+    );
+
+    first.deinit(testing.allocator);
+
+    // LOCK is intentionally left behind; the OS released the advisory lock.
+    var second = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+    defer second.deinit(testing.allocator);
+    try expectResponse(&second, "SEARCH 0 1 7", "OK 1\nHIT 0 49\n");
+}
+
+test "persistence: corrupt snapshot fails startup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        defer s.deinit(testing.allocator);
+        try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
+        try expectResponse(&s, "ADD 0 7", "OK 0\n");
+    }
+
+    const snapshot_path = try std.fmt.allocPrint(testing.allocator, "{s}/snapshot.bin", .{data_dir});
+    defer testing.allocator.free(snapshot_path);
+    {
+        const f = try std.Io.Dir.cwd().openFile(testing.io, snapshot_path, .{ .mode = .read_write });
+        defer f.close(testing.io);
+        const bad = [1]u8{'X'};
+        try f.writePositionalAll(testing.io, &bad, 0);
+    }
+
+    try testing.expectError(
+        error.CorruptPersistence,
+        Server.initPersistent(testing.allocator, testing.io, data_dir, .{}),
+    );
+}
+
+test "persistence: corrupt snapshot text length is rejected before allocation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    // Create the directory, then simulate a crash before any snapshot exists.
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        abandonPersistentServer(&s);
+    }
+
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(testing.allocator);
+    try snapshot.appendSlice(testing.allocator, "VECTDB01");
+    try appendIntLe(&snapshot, u32, 1); // version
+    try appendIntLe(&snapshot, u64, 0); // last_seq
+    try appendIntLe(&snapshot, u32, 1); // slot count
+    try snapshot.append(testing.allocator, 1); // live collection
+    try appendIntLe(&snapshot, u16, 1); // dims
+    try snapshot.append(testing.allocator, 1); // elem_size
+    try snapshot.append(testing.allocator, 0); // unsigned
+    try appendIntLe(&snapshot, u64, 1); // next_id
+    try appendIntLe(&snapshot, u64, 1); // count
+    try appendIntLe(&snapshot, u64, 0); // vector id
+    try snapshot.append(testing.allocator, 7); // raw vector byte
+    try appendIntLe(&snapshot, u32, std.math.maxInt(u32)); // bogus text length
+    const crc = std.hash.Crc32.hash(snapshot.items);
+    try appendIntLe(&snapshot, u32, crc);
+
+    const snapshot_path = try std.fmt.allocPrint(testing.allocator, "{s}/snapshot.bin", .{data_dir});
+    defer testing.allocator.free(snapshot_path);
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, snapshot_path, .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, snapshot.items, 0);
+    }
+
+    try testing.expectError(
+        error.CorruptPersistence,
+        Server.initPersistent(testing.allocator, testing.io, data_dir, .{}),
+    );
+}
+
+test "persistence: WAL sequence gap fails startup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    {
+        var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
+        try expectResponse(&s, "ADD 0 7", "OK 0\n");
+        abandonPersistentServer(&s);
+    }
+
+    const wal_path = try std.fmt.allocPrint(testing.allocator, "{s}/wal.log", .{data_dir});
+    defer testing.allocator.free(wal_path);
+    {
+        const wal = try std.Io.Dir.cwd().openFile(testing.io, wal_path, .{ .mode = .read_write });
+        defer wal.close(testing.io);
+        const len = try wal.length(testing.io);
+        const data = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(data);
+        _ = try wal.readPositionalAll(testing.io, data, 0);
+
+        const first_len = std.mem.readInt(u32, data[0..4], .little);
+        const second_off: usize = 16 + first_len;
+        const second_len = std.mem.readInt(u32, data[second_off..][0..4], .little);
+        const second_payload = data[second_off + 16 .. second_off + 16 + second_len];
+        const second_seq_offset: u64 = second_off + 4;
+
+        // Keep the CRC valid while introducing a sequence gap (2 -> 3).
+        var seq_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &seq_bytes, 3, .little);
+        var crc = std.hash.Crc32.init();
+        crc.update(&seq_bytes);
+        crc.update(second_payload);
+        var crc_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc_bytes, crc.final(), .little);
+
+        try wal.writePositionalAll(testing.io, &seq_bytes, second_seq_offset);
+        try wal.writePositionalAll(testing.io, &crc_bytes, second_off + 12);
+    }
+
+    try testing.expectError(
+        error.CorruptPersistence,
+        Server.initPersistent(testing.allocator, testing.io, data_dir, .{}),
+    );
+}
+
 test "persistence: graceful restart restores handles, ids, text, and empty collections" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
