@@ -248,8 +248,17 @@ pub const Collection = struct {
 
         // Copy first: on OOM the old payload must stay intact.
         const copy = try gpa.dupe(u8, text);
+        c.replace_text_owned(gpa, vector_id, copy);
+    }
+
+    /// Commits a caller-allocated text payload to a live vector, freeing the
+    /// previous payload if any. Infallible so callers can log to the WAL
+    /// after allocating the replacement and before mutating state.
+    pub fn replace_text_owned(c: *Collection, gpa: std.mem.Allocator, vector_id: u64, owned_text: []u8) void {
+        const slot: u32 = c.vector_to_slot.get(vector_id).?;
+        std.debug.assert(c.alive.isSet(slot));
         const old = c.texts.items[slot];
-        c.texts.items[slot] = copy; // commit
+        c.texts.items[slot] = owned_text;
         if (old.len > 0) gpa.free(old);
     }
 
@@ -552,6 +561,16 @@ pub const Collection = struct {
         return true;
     }
 
+    /// Validates `elems` against the collection schema and encodes them as
+    /// little-endian bytes suitable for storage or WAL logging.
+    pub fn encode_vector(c: *const Collection, gpa: std.mem.Allocator, elems: []const i256) CollectionError![]u8 {
+        if (elems.len != c.size) return error.DimensionMismatch;
+        for (elems) |elem| {
+            if (!c.fits(elem)) return error.ValueOutOfRange;
+        }
+        return c.encodeQuery(gpa, elems);
+    }
+
     /// Encodes validated query components into the same little-endian layout
     /// as stored vectors.
     fn encodeQuery(c: *const Collection, gpa: std.mem.Allocator, query: []const i256) ![]u8 {
@@ -580,18 +599,39 @@ pub const Collection = struct {
         const limit: usize = if (want_all) std.math.maxInt(usize) else k;
         var top = TopK.init(gpa, limit, want_all);
         errdefer top.deinit();
+        if (!want_all) try top.hits.ensureTotalCapacity(gpa, limit);
+
+        const stride: usize = @as(usize, c.size) * c.elem_size;
+        const dims_ptr = c.dims.items.ptr;
+        const offsets = c.slot_offset.items;
+        const slot_ids = c.slot_id.items;
+        const norms = c.norms.items;
+        const scaled_qnorm = query_norm * (1.0 + 1e-12);
+        var full = false;
+        var worst: f64 = -std.math.inf(f64);
 
         var slot: usize = 0;
         while (slot < c.alive.bit_length) : (slot += 1) {
             if (!c.alive.isSet(slot)) continue;
 
-            if (top.worst()) |worst| {
-                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
-            }
+            if (full and scaled_qnorm * norms[slot] <= worst) continue;
 
-            const bytes = c.vector_bytes(slot).?;
+            const start: usize = offsets[slot];
+            const bytes = dims_ptr[start..][0..stride];
             const score: f64 = @floatFromInt(dot(bytes, query_bytes));
-            try top.add(.{ .id = c.slot_id.items[slot], .score = score });
+            if (want_all) {
+                try top.hits.append(gpa, .{ .id = slot_ids[slot], .score = score });
+            } else if (!full) {
+                try insertHit(gpa, &top.hits, .{ .id = slot_ids[slot], .score = score });
+                if (top.hits.items.len == limit) {
+                    full = true;
+                    worst = top.hits.items[limit - 1].score;
+                }
+            } else if (score > worst) {
+                _ = top.hits.pop();
+                try insertHit(gpa, &top.hits, .{ .id = slot_ids[slot], .score = score });
+                worst = top.hits.items[limit - 1].score;
+            }
         }
 
         return top.finish();
@@ -614,23 +654,32 @@ pub const Collection = struct {
         var top = TopK.init(gpa, limit, want_all);
         errdefer top.deinit();
 
+        const elem_size: usize = c.elem_size;
+        const stride: usize = @as(usize, c.size) * elem_size;
+        const dims_ptr = c.dims.items.ptr;
+        const offsets = c.slot_offset.items;
+        const slot_ids = c.slot_id.items;
+        const norms = c.norms.items;
+        const scaled_qnorm = query_norm * (1.0 + 1e-12);
+        const signed = c.signed;
+
         var slot: usize = 0;
         while (slot < c.alive.bit_length) : (slot += 1) {
             if (!c.alive.isSet(slot)) continue;
 
             if (top.worst()) |worst| {
-                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
+                if (scaled_qnorm * norms[slot] <= worst) continue;
             }
 
+            const bytes = dims_ptr[@as(usize, offsets[slot])..][0..stride];
             var score: f64 = 0;
             var dim: usize = 0;
             while (dim < c.size) : (dim += 1) {
-                // The slot is live and `dim < size`, so `get` cannot fail.
-                const stored = c.get(slot, dim).?;
+                const stored = decodeElementLE(bytes[dim * elem_size ..][0..elem_size], signed);
                 score += q[dim] * @as(f64, @floatFromInt(stored));
             }
 
-            try top.add(.{ .id = c.slot_id.items[slot], .score = score });
+            try top.add(.{ .id = slot_ids[slot], .score = score });
         }
 
         return top.finish();
@@ -701,7 +750,7 @@ pub const Collection = struct {
             while (slot < c.alive.bit_length) : (slot += 1) {
                 if (!c.alive.isSet(slot)) continue;
                 c.copySlotToF64(slot, scratch);
-                try built.addId(gpa, built.nearest(scratch), c.slot_id.items[slot]);
+                try built.addId(gpa, built.nearest(scratch), c.slot_id.items[slot], @intCast(slot));
             }
         }
 
@@ -738,9 +787,10 @@ pub const Collection = struct {
         return null;
     }
 
-    /// Approximate search: IVF candidates are exact-reranked through the same
-    /// typed kernel dispatch as exact search. If the index is absent or dirty,
-    /// this falls back to the unchanged exact search.
+    /// Approximate search: IVF candidates are exact-reranked directly from
+    /// the probed inverted lists (zero-copy candidate traversal, no per-vector
+    /// hash lookup) through the same typed kernel dispatch as exact search.
+    /// If the index is absent or dirty, this falls back to exact search.
     pub fn searchAnn(c: *const Collection, gpa: std.mem.Allocator, query: []const i256, k: u16) CollectionError![]Hit {
         if (query.len != c.size) return error.DimensionMismatch;
 
@@ -751,24 +801,30 @@ pub const Collection = struct {
             defer gpa.free(query_f64);
             for (query, 0..) |elem, i| query_f64[i] = @floatFromInt(elem);
 
-            var candidates: std.ArrayList(u64) = .empty;
-            defer candidates.deinit(gpa);
-            try idx.gatherCandidates(gpa, query_f64, &candidates);
-            return c.searchCandidates(gpa, query, k, candidates.items);
+            var stack_lists: [64]u32 = undefined;
+            const probe = @min(idx.nprobe, idx.nlist);
+            const list_ids = if (probe <= stack_lists.len)
+                stack_lists[0..idx.selectProbeLists(query_f64, &stack_lists)]
+            else
+                try idx.selectProbeListsAlloc(gpa, query_f64);
+            defer if (probe > stack_lists.len) gpa.free(list_ids);
+
+            return c.searchIvfLists(gpa, query, k, idx, list_ids);
         }
 
         return c.search(gpa, query, k);
     }
 
-    /// Exact-scoring pass over an id subset. This is the only place ANN
-    /// candidates become hits. It deliberately mirrors the typed dispatch of
-    /// `search` without changing that function.
-    fn searchCandidates(
+    /// Exact-scoring pass directly over the selected IVF inverted lists.
+    /// Uses cached internal slots verified against `alive` and `slot_id` to
+    /// skip hash-map lookups and avoid copying candidate arrays.
+    fn searchIvfLists(
         c: *const Collection,
         gpa: std.mem.Allocator,
         query: []const i256,
         k: u16,
-        ids: []const u64,
+        idx: *const Ivf,
+        list_ids: []const u32,
     ) CollectionError![]Hit {
         var query_norm_sq: f64 = 0;
         for (query) |elem| {
@@ -783,27 +839,28 @@ pub const Collection = struct {
 
             switch (c.elem_size) {
                 1 => return if (c.signed)
-                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, i32, kernels.dotI8)
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, i32, kernels.dotI8)
                 else
-                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, u32, kernels.dotU8),
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, u32, kernels.dotU8),
                 2 => return if (c.signed)
-                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, i64, kernels.dotI16)
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, i64, kernels.dotI16)
                 else
-                    c.searchCandidatesTyped(gpa, query_bytes, query_norm, k, ids, u64, kernels.dotU16),
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, u64, kernels.dotU16),
                 else => unreachable,
             }
         }
 
-        return c.searchCandidatesGeneric(gpa, query, query_norm, k, ids);
+        return c.searchIvfListsGeneric(gpa, query, query_norm, k, idx, list_ids);
     }
 
-    fn searchCandidatesTyped(
+    fn searchIvfListsTyped(
         c: *const Collection,
         gpa: std.mem.Allocator,
         query_bytes: []const u8,
         query_norm: f64,
         k: u16,
-        ids: []const u64,
+        idx: *const Ivf,
+        list_ids: []const u32,
         comptime Acc: type,
         comptime dot: fn ([]const u8, []const u8) Acc,
     ) CollectionError![]Hit {
@@ -811,30 +868,67 @@ pub const Collection = struct {
         const limit: usize = if (want_all) std.math.maxInt(usize) else k;
         var top = TopK.init(gpa, limit, want_all);
         errdefer top.deinit();
+        if (!want_all) try top.hits.ensureTotalCapacity(gpa, limit);
 
-        for (ids) |id| {
-            const slot: u32 = c.vector_to_slot.get(id) orelse continue;
-            if (!c.alive.isSet(slot)) continue;
+        const stride: usize = @as(usize, c.size) * c.elem_size;
+        const dims_ptr = c.dims.items.ptr;
+        const offsets = c.slot_offset.items;
+        const slot_ids = c.slot_id.items;
+        const norms = c.norms.items;
+        const bit_len = c.alive.bit_length;
+        const scaled_qnorm = query_norm * (1.0 + 1e-12);
+        const prefetch_dist: usize = 8;
+        var full = false;
+        var worst: f64 = -std.math.inf(f64);
 
-            if (top.worst()) |worst| {
-                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
+        for (list_ids) |list_idx| {
+            const ids = idx.lists.items[list_idx].items;
+            const slots = idx.slot_lists.items[list_idx].items;
+            std.debug.assert(ids.len == slots.len);
+
+            for (ids, slots, 0..) |id, slot_u32, pos| {
+                if (pos + prefetch_dist < slots.len) {
+                    const pslot: usize = slots[pos + prefetch_dist];
+                    if (pslot < bit_len) {
+                        const pstart: usize = offsets[pslot];
+                        @prefetch(dims_ptr + pstart, .{ .rw = .read, .locality = 1, .cache = .data });
+                    }
+                }
+
+                const slot: usize = slot_u32;
+                if (slot >= bit_len or !c.alive.isSet(slot) or slot_ids[slot] != id) continue;
+
+                if (full and scaled_qnorm * norms[slot] <= worst) continue;
+
+                const bytes = dims_ptr[@as(usize, offsets[slot])..][0..stride];
+                const score: f64 = @floatFromInt(dot(bytes, query_bytes));
+                if (want_all) {
+                    try top.hits.append(gpa, .{ .id = id, .score = score });
+                } else if (!full) {
+                    try insertHit(gpa, &top.hits, .{ .id = id, .score = score });
+                    if (top.hits.items.len == limit) {
+                        full = true;
+                        worst = top.hits.items[limit - 1].score;
+                    }
+                } else if (score > worst) {
+                    _ = top.hits.pop();
+                    try insertHit(gpa, &top.hits, .{ .id = id, .score = score });
+                    worst = top.hits.items[limit - 1].score;
+                }
             }
-
-            const bytes = c.vector_bytes(slot).?;
-            const score: f64 = @floatFromInt(dot(bytes, query_bytes));
-            try top.add(.{ .id = id, .score = score });
         }
 
         return top.finish();
     }
 
-    fn searchCandidatesGeneric(
+    fn searchIvfListsGeneric(
         c: *const Collection,
         gpa: std.mem.Allocator,
         query: []const i256,
         query_norm: f64,
         k: u16,
-        ids: []const u64,
+        idx: *const Ivf,
+        list_ids: []const u32,
     ) CollectionError![]Hit {
         const q = try gpa.alloc(f64, query.len);
         defer gpa.free(q);
@@ -845,21 +939,38 @@ pub const Collection = struct {
         var top = TopK.init(gpa, limit, want_all);
         errdefer top.deinit();
 
-        for (ids) |id| {
-            const slot: u32 = c.vector_to_slot.get(id) orelse continue;
-            if (!c.alive.isSet(slot)) continue;
+        const elem_size: usize = c.elem_size;
+        const stride: usize = @as(usize, c.size) * elem_size;
+        const dims_ptr = c.dims.items.ptr;
+        const offsets = c.slot_offset.items;
+        const slot_ids = c.slot_id.items;
+        const norms = c.norms.items;
+        const bit_len = c.alive.bit_length;
+        const scaled_qnorm = query_norm * (1.0 + 1e-12);
+        const signed = c.signed;
 
-            if (top.worst()) |worst| {
-                if (query_norm * c.norms.items[slot] * (1.0 + 1e-12) <= worst) continue;
-            }
+        for (list_ids) |list_idx| {
+            const ids = idx.lists.items[list_idx].items;
+            const slots = idx.slot_lists.items[list_idx].items;
+            std.debug.assert(ids.len == slots.len);
 
-            var score: f64 = 0;
-            var dim: usize = 0;
-            while (dim < c.size) : (dim += 1) {
-                const stored = c.get(slot, dim).?;
-                score += q[dim] * @as(f64, @floatFromInt(stored));
+            for (ids, slots) |id, slot_u32| {
+                const slot: usize = slot_u32;
+                if (slot >= bit_len or !c.alive.isSet(slot) or slot_ids[slot] != id) continue;
+
+                if (top.worst()) |worst| {
+                    if (scaled_qnorm * norms[slot] <= worst) continue;
+                }
+
+                const bytes = dims_ptr[@as(usize, offsets[slot])..][0..stride];
+                var score: f64 = 0;
+                var dim: usize = 0;
+                while (dim < c.size) : (dim += 1) {
+                    const stored = decodeElementLE(bytes[dim * elem_size ..][0..elem_size], signed);
+                    score += q[dim] * @as(f64, @floatFromInt(stored));
+                }
+                try top.add(.{ .id = id, .score = score });
             }
-            try top.add(.{ .id = id, .score = score });
         }
 
         return top.finish();
@@ -867,8 +978,44 @@ pub const Collection = struct {
 
     fn copySlotToF64(c: *const Collection, slot: usize, out: []f64) void {
         std.debug.assert(out.len == c.size);
-        for (0..c.size) |dim| {
-            out[dim] = @floatFromInt(c.get(slot, dim).?);
+        const elem_size: usize = c.elem_size;
+        const stride: usize = @as(usize, c.size) * elem_size;
+        const bytes = c.dims.items[@as(usize, c.slot_offset.items[slot])..][0..stride];
+
+        if (kernels.little_endian) {
+            switch (c.elem_size) {
+                1 => {
+                    if (c.signed) {
+                        for (bytes, out) |b, *dst| {
+                            dst.* = @floatFromInt(@as(i8, @bitCast(b)));
+                        }
+                    } else {
+                        for (bytes, out) |b, *dst| {
+                            dst.* = @floatFromInt(b);
+                        }
+                    }
+                    return;
+                },
+                2 => {
+                    if (c.signed) {
+                        for (out, 0..) |*dst, dim| {
+                            const v = @as(*align(1) const i16, @ptrCast(bytes.ptr + dim * 2)).*;
+                            dst.* = @floatFromInt(v);
+                        }
+                    } else {
+                        for (out, 0..) |*dst, dim| {
+                            const v = @as(*align(1) const u16, @ptrCast(bytes.ptr + dim * 2)).*;
+                            dst.* = @floatFromInt(v);
+                        }
+                    }
+                    return;
+                },
+                else => {},
+            }
+        }
+
+        for (out, 0..) |*dst, dim| {
+            dst.* = @floatFromInt(decodeElementLE(bytes[dim * elem_size ..][0..elem_size], c.signed));
         }
     }
 
@@ -884,7 +1031,7 @@ pub const Collection = struct {
             defer gpa.free(scratch);
 
             c.copySlotToF64(slot, scratch);
-            idx.addId(gpa, idx.nearest(scratch), id) catch {
+            idx.addId(gpa, idx.nearest(scratch), id, @intCast(slot)) catch {
                 idx.dirty = true;
             };
         }

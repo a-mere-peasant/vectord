@@ -26,28 +26,89 @@ inline fn loadElement(comptime T: type, ptr: [*]const u8) T {
     return @as(*align(1) const T, @ptrCast(ptr)).*;
 }
 
+inline fn loadF64Vector(comptime V: type, ptr: [*]const f64) V {
+    return @as(*align(1) const V, @ptrCast(ptr)).*;
+}
+
+const has_avx2 = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+/// Pairwise dot product of two 16-element `i16` vectors into an 8-element
+/// `i32` vector. Uses `vpmaddwd` directly on AVX2 (100% exact for all i8/u8
+/// inputs since `a0*b0 + a1*b1` fits in `i32` without saturation).
+inline fn pairwiseDotI16ToI32(av: @Vector(16, i16), bv: @Vector(16, i16)) @Vector(8, i32) {
+    if (comptime has_avx2) {
+        return asm ("vpmaddwd %[b], %[a], %[out]"
+            : [out] "=x" (-> @Vector(8, i32)),
+            : [a] "x" (av),
+              [b] "x" (bv),
+        );
+    }
+    const V8i32 = @Vector(8, i32);
+    const even_mask = [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 };
+    const odd_mask = [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 };
+    const ae: V8i32 = @intCast(@shuffle(i16, av, undefined, even_mask));
+    const be: V8i32 = @intCast(@shuffle(i16, bv, undefined, even_mask));
+    const ao: V8i32 = @intCast(@shuffle(i16, av, undefined, odd_mask));
+    const bo: V8i32 = @intCast(@shuffle(i16, bv, undefined, odd_mask));
+    return ae * be + ao * bo;
+}
+
+/// Squared L2 distance between two matching `f64` slices using SIMD FMA.
+pub fn sqDistF64(a: []const f64, b: []const f64) f64 {
+    std.debug.assert(a.len == b.len);
+
+    const lanes = 4;
+    const V = @Vector(lanes, f64);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var i: usize = 0;
+    while (i + lanes * 2 <= a.len) : (i += lanes * 2) {
+        const d0 = loadF64Vector(V, a.ptr + i) - loadF64Vector(V, b.ptr + i);
+        const d1 = loadF64Vector(V, a.ptr + i + lanes) - loadF64Vector(V, b.ptr + i + lanes);
+        acc0 = @mulAdd(V, d0, d0, acc0);
+        acc1 = @mulAdd(V, d1, d1, acc1);
+    }
+    while (i + lanes <= a.len) : (i += lanes) {
+        const d = loadF64Vector(V, a.ptr + i) - loadF64Vector(V, b.ptr + i);
+        acc0 = @mulAdd(V, d, d, acc0);
+    }
+    var sum: f64 = @reduce(.Add, acc0 + acc1);
+    while (i < a.len) : (i += 1) {
+        const d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
 /// Dot product of `a.len` i8 elements. The total fits in i32 for the
 /// collection's maximum of 2047 dimensions: 2047 * 128 * 128 < 2^31.
 pub fn dotI8(a: []const u8, b: []const u8) i32 {
     std.debug.assert(a.len == b.len);
     std.debug.assert(a.len % @sizeOf(i8) == 0);
 
-    const lanes = 32;
-    const V8 = @Vector(lanes, i8);
-    const V16 = @Vector(lanes, i16);
-    const V32 = @Vector(lanes, i32);
+    const V16i8 = @Vector(16, i8);
+    const V16i16 = @Vector(16, i16);
+    const V8i32 = @Vector(8, i32);
 
-    var acc: V32 = @splat(0);
+    var acc0: V8i32 = @splat(0);
+    var acc1: V8i32 = @splat(0);
     var i: usize = 0;
-    while (i + lanes <= a.len) : (i += lanes) {
-        const av = loadVector(V8, a.ptr + i);
-        const bv = loadVector(V8, b.ptr + i);
-        // i8 products fit in i16; widen only for the accumulator.
-        const prod: V16 = @as(V16, @intCast(av)) * @as(V16, @intCast(bv));
-        acc += @as(V32, @intCast(prod));
+    while (i + 32 <= a.len) : (i += 32) {
+        const av0: V16i16 = @intCast(loadVector(V16i8, a.ptr + i));
+        const bv0: V16i16 = @intCast(loadVector(V16i8, b.ptr + i));
+        const av1: V16i16 = @intCast(loadVector(V16i8, a.ptr + i + 16));
+        const bv1: V16i16 = @intCast(loadVector(V16i8, b.ptr + i + 16));
+        acc0 += pairwiseDotI16ToI32(av0, bv0);
+        acc1 += pairwiseDotI16ToI32(av1, bv1);
+    }
+    while (i + 16 <= a.len) : (i += 16) {
+        const av: V16i16 = @intCast(loadVector(V16i8, a.ptr + i));
+        const bv: V16i16 = @intCast(loadVector(V16i8, b.ptr + i));
+        acc0 += pairwiseDotI16ToI32(av, bv);
     }
 
-    var sum: i32 = @reduce(.Add, acc);
+    var sum: i32 = @reduce(.Add, acc0 + acc1);
     while (i < a.len) : (i += 1) {
         const x: i8 = @bitCast(a[i]);
         const y: i8 = @bitCast(b[i]);
@@ -56,26 +117,33 @@ pub fn dotI8(a: []const u8, b: []const u8) i32 {
     return sum;
 }
 
-/// Dot product of `a.len` u8 elements. The total fits in u32 for at most
-/// 2047 dimensions: 2047 * 255 * 255 < 2^31.
+/// Dot product of `a.len` u8 elements. The total fits in u32 (and i32) for at
+/// most 2047 dimensions: 2047 * 255 * 255 < 2^31.
 pub fn dotU8(a: []const u8, b: []const u8) u32 {
     std.debug.assert(a.len == b.len);
 
-    const lanes = 32;
-    const V8 = @Vector(lanes, u8);
-    const V16 = @Vector(lanes, u16);
-    const V32 = @Vector(lanes, u32);
+    const V16u8 = @Vector(16, u8);
+    const V16i16 = @Vector(16, i16);
+    const V8i32 = @Vector(8, i32);
 
-    var acc: V32 = @splat(0);
+    var acc0: V8i32 = @splat(0);
+    var acc1: V8i32 = @splat(0);
     var i: usize = 0;
-    while (i + lanes <= a.len) : (i += lanes) {
-        const av = loadVector(V8, a.ptr + i);
-        const bv = loadVector(V8, b.ptr + i);
-        const prod: V16 = @as(V16, @intCast(av)) * @as(V16, @intCast(bv));
-        acc += @as(V32, @intCast(prod));
+    while (i + 32 <= a.len) : (i += 32) {
+        const av0: V16i16 = @intCast(loadVector(V16u8, a.ptr + i));
+        const bv0: V16i16 = @intCast(loadVector(V16u8, b.ptr + i));
+        const av1: V16i16 = @intCast(loadVector(V16u8, a.ptr + i + 16));
+        const bv1: V16i16 = @intCast(loadVector(V16u8, b.ptr + i + 16));
+        acc0 += pairwiseDotI16ToI32(av0, bv0);
+        acc1 += pairwiseDotI16ToI32(av1, bv1);
+    }
+    while (i + 16 <= a.len) : (i += 16) {
+        const av: V16i16 = @intCast(loadVector(V16u8, a.ptr + i));
+        const bv: V16i16 = @intCast(loadVector(V16u8, b.ptr + i));
+        acc0 += pairwiseDotI16ToI32(av, bv);
     }
 
-    var sum: u32 = @reduce(.Add, acc);
+    var sum: u32 = @intCast(@reduce(.Add, acc0 + acc1));
     while (i < a.len) : (i += 1) {
         sum += @as(u32, a[i]) * @as(u32, b[i]);
     }

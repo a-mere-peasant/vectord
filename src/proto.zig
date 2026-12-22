@@ -38,6 +38,7 @@
 //! validates each value against the collection's declared element type.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const db = @import("db.zig");
 const store_mod = @import("store.zig");
 
@@ -103,23 +104,30 @@ pub const Server = struct {
         return .{ .db = database, .live = live, .lock = .init, .store = st };
     }
 
-    pub fn deinit(s: *Server, gpa: std.mem.Allocator) void {
+    /// Returns whether the final persistence checkpoint succeeded. In-memory
+    /// servers always return true.
+    pub fn deinit(s: *Server, gpa: std.mem.Allocator) bool {
+        var checkpoint_ok = true;
         if (s.store) |*st| {
             st.checkpoint(&s.db, s.live.items) catch |err| {
-                std.debug.print("vectord: final checkpoint failed: {s}\n", .{@errorName(err)});
+                if (!builtin.is_test) {
+                    std.debug.print("vectord: final checkpoint failed: {s}\n", .{@errorName(err)});
+                }
+                checkpoint_ok = false;
             };
             st.deinit(gpa);
             s.store = null;
         }
         s.live.deinit(gpa);
         s.db.deinit(gpa);
+        return checkpoint_ok;
     }
 
     /// A failed WAL write leaves memory possibly ahead of disk; stop accepting
     /// further state mutations instead of diverging further.
     fn ensurePersistReady(s: *Server) CommandError!void {
         if (s.store) |*st| {
-            if (st.failed) return error.PersistenceFailed;
+            if (st.isFailed()) return error.PersistenceFailed;
         }
     }
 
@@ -190,16 +198,21 @@ pub const Server = struct {
             else
                 return error.BadRequest;
 
-            // Reserve the handle slot before creating the collection, so a
-            // failure can never misalign `live` with `db.collections`.
-            try s.live.ensureUnusedCapacity(gpa, 1);
-            _ = try s.db.add_collection(gpa, elem_size, signed, dims);
-            s.live.appendAssumeCapacity(true);
+            if (elem_size == 0 or elem_size > 32) return error.InvalidElementType;
+            if (s.db.collections.items.len == db.max_collections) return error.MaxCollectionsReached;
 
-            const handle = s.live.items.len - 1;
+            // Reserve both handle slots before logging, so a failure can never
+            // misalign `live` with `db.collections` or leave the WAL ahead of
+            // memory.
+            try s.live.ensureUnusedCapacity(gpa, 1);
+            try s.db.collections.ensureUnusedCapacity(gpa, 1);
+
+            const handle = s.live.items.len;
             if (s.store) |*st| {
                 try st.logNewCollection(gpa, @intCast(handle), dims, elem_size, signed);
             }
+            _ = try s.db.add_collection(gpa, elem_size, signed, dims);
+            s.live.appendAssumeCapacity(true);
             s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{handle});
             return;
@@ -236,11 +249,12 @@ pub const Server = struct {
             defer values.deinit(gpa);
             try parseValues(gpa, &tokens, &values);
 
-            const id = try c.add_vector(gpa, values.items);
             if (s.store) |*st| {
-                const raw = c.vectorBytesById(id) orelse return error.PersistenceFailed;
-                try st.logAddVector(gpa, @intCast(handle), id, raw);
+                const raw = try c.encode_vector(gpa, values.items);
+                defer gpa.free(raw);
+                try st.logAddVector(gpa, @intCast(handle), c.next_id, raw);
             }
+            const id = try c.add_vector(gpa, values.items);
             s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{id});
             return;
@@ -252,13 +266,15 @@ pub const Server = struct {
             const vector_id = try nextU64(&tokens);
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
+            if (!c.has_vector(vector_id)) return error.NoSuchVector;
+            try c.free_list.ensureUnusedCapacity(gpa, 1);
+            if (s.store) |*st| {
+                try st.logDeleteVector(gpa, @intCast(handle), vector_id);
+            }
             _ = c.delete_vector(gpa, vector_id) catch |err| switch (err) {
                 error.DoesNotExist => return error.NoSuchVector,
                 else => return err,
             };
-            if (s.store) |*st| {
-                try st.logDeleteVector(gpa, @intCast(handle), vector_id);
-            }
             s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{vector_id});
             return;
@@ -388,13 +404,13 @@ pub const Server = struct {
             const text = if (id_end) |idx| after_handle[idx + 1 ..] else "";
 
             const c = s.collection(handle) orelse return error.NoSuchCollection;
-            c.set_text(gpa, vector_id, text) catch |err| switch (err) {
-                error.DoesNotExist => return error.NoSuchVector,
-                else => return err,
-            };
+            if (!c.has_vector(vector_id)) return error.NoSuchVector;
+            const copy = try gpa.dupe(u8, text);
+            errdefer gpa.free(copy);
             if (s.store) |*st| {
                 try st.logSetText(gpa, @intCast(handle), vector_id, text);
             }
+            c.replace_text_owned(gpa, vector_id, copy);
             s.maybeCompact();
             try out.appendSlice(gpa, "OK\n");
             return;
@@ -422,12 +438,11 @@ pub const Server = struct {
             const handle = try nextU64(&tokens);
             if (tokens.next() != null) return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
-
-            c.deinit(gpa);
-            s.live.items[@intCast(handle)] = false;
             if (s.store) |*st| {
                 try st.logDropCollection(gpa, @intCast(handle));
             }
+            c.deinit(gpa);
+            s.live.items[@intCast(handle)] = false;
             s.maybeCompact();
             try out.appendSlice(gpa, "OK\n");
             return;
@@ -522,7 +537,7 @@ fn expectResponse(s: *Server, line: []const u8, expected: []const u8) !void {
 
 test "protocol: vector lifecycle, search, text, and list" {
     var s = try Server.init(testing.allocator);
-    defer s.deinit(testing.allocator);
+    defer _ = s.deinit(testing.allocator);
 
     try expectResponse(&s, "PING", "PONG\n");
     try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
@@ -551,7 +566,7 @@ test "protocol: vector lifecycle, search, text, and list" {
 
 test "protocol: drop empties a collection and frees its handle" {
     var s = try Server.init(testing.allocator);
-    defer s.deinit(testing.allocator);
+    defer _ = s.deinit(testing.allocator);
 
     const waited = try send(&s, "NEW 2 1 unsigned");
     testing.allocator.free(waited);
@@ -572,7 +587,7 @@ test "protocol: drop empties a collection and frees its handle" {
 
 test "protocol: malformed input and engine errors are reported, not fatal" {
     var s = try Server.init(testing.allocator);
-    defer s.deinit(testing.allocator);
+    defer _ = s.deinit(testing.allocator);
 
     try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
 
@@ -606,7 +621,7 @@ test "protocol: malformed input and engine errors are reported, not fatal" {
 
 test "protocol: k = 0 returns all hits; empty text clears a payload" {
     var s = try Server.init(testing.allocator);
-    defer s.deinit(testing.allocator);
+    defer _ = s.deinit(testing.allocator);
 
     try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
     try expectResponse(&s, "ADD 0 1", "OK 0\n");
@@ -623,7 +638,7 @@ test "protocol: k = 0 returns all hits; empty text clears a payload" {
 
 test "protocol: IVF index build, status, probe, ANN search, and drop" {
     var s = try Server.init(testing.allocator);
-    defer s.deinit(testing.allocator);
+    defer _ = s.deinit(testing.allocator);
 
     try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
     try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
@@ -692,16 +707,23 @@ test "persistence: data dir lock is exclusive and stale lock reopens" {
     try expectResponse(&first, "NEW 1 1 unsigned", "OK 0\n");
     try expectResponse(&first, "ADD 0 7", "OK 0\n");
 
+    const lock_path = try std.fmt.allocPrint(testing.allocator, "{s}/LOCK", .{data_dir});
+    defer testing.allocator.free(lock_path);
+    const lock_info = try std.Io.Dir.cwd().readFileAlloc(testing.io, lock_path, testing.allocator, .limited(256));
+    defer testing.allocator.free(lock_info);
+    try testing.expect(std.mem.indexOf(u8, lock_info, "pid=") != null);
+    try testing.expect(std.mem.indexOf(u8, lock_info, "started_s=") != null);
+
     try testing.expectError(
         error.DataDirLocked,
         Server.initPersistent(testing.allocator, testing.io, data_dir, .{}),
     );
 
-    first.deinit(testing.allocator);
+    _ = first.deinit(testing.allocator);
 
     // LOCK is intentionally left behind; the OS released the advisory lock.
     var second = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
-    defer second.deinit(testing.allocator);
+    defer _ = second.deinit(testing.allocator);
     try expectResponse(&second, "SEARCH 0 1 7", "OK 1\nHIT 0 49\n");
 }
 
@@ -713,7 +735,7 @@ test "persistence: corrupt snapshot fails startup" {
 
     {
         var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
-        defer s.deinit(testing.allocator);
+        defer _ = s.deinit(testing.allocator);
         try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
         try expectResponse(&s, "ADD 0 7", "OK 0\n");
     }
@@ -833,7 +855,7 @@ test "persistence: graceful restart restores handles, ids, text, and empty colle
 
     {
         var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
-        defer s.deinit(testing.allocator);
+        defer _ = s.deinit(testing.allocator);
 
         try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
         try expectResponse(&s, "ADD 0 3 4", "OK 0\n");
@@ -854,7 +876,9 @@ test "persistence: graceful restart restores handles, ids, text, and empty colle
 
     {
         var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
-        defer s.deinit(testing.allocator);
+        defer _ = s.deinit(testing.allocator);
+        try testing.expect(s.store.?.recovery.snapshot_loaded);
+        try testing.expectEqual(@as(u64, 0), s.store.?.recovery.wal_records_applied);
 
         try expectResponse(&s, "LIST", "OK 2\nCOLLECTION 1 2 2 signed 1\nCOLLECTION 2 1 1 unsigned 0\n");
         try expectResponse(&s, "SEARCH 1 10 -1 2", "OK 1\nHIT 0 5 neg\n");
@@ -881,6 +905,8 @@ test "persistence: WAL replay recovers mutations and ignores a torn tail" {
 
     {
         var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+        try testing.expectEqual(store_mod.WalSync.page_cache, s.store.?.wal_sync);
+        try testing.expect(s.store.?.periodic == null);
         try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
         try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
         try expectResponse(&s, "ADD 0 3 4", "OK 1\n");
@@ -910,7 +936,10 @@ test "persistence: WAL replay recovers mutations and ignores a torn tail" {
 
     {
         var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
-        defer s.deinit(testing.allocator);
+        defer _ = s.deinit(testing.allocator);
+        try testing.expect(!s.store.?.recovery.snapshot_loaded);
+        try testing.expect(s.store.?.recovery.wal_records_applied > 0);
+        try testing.expect(s.store.?.recovery.wal_discarded_bytes > 0);
 
         try expectResponse(&s, "LIST", "OK 2\nCOLLECTION 0 2 1 unsigned 2\nCOLLECTION 2 2 1 unsigned 0\n");
         try expectResponse(&s, "SEARCH 0 10 5 6", "OK 2\nHIT 2 61 second\nHIT 1 39\n");
@@ -928,4 +957,164 @@ test "persistence: WAL replay recovers mutations and ignores a torn tail" {
         defer testing.allocator.free(data);
         try testing.expect(std.mem.indexOf(u8, data, "torn-wal-tail") == null);
     }
+}
+
+test "persistence: final checkpoint failure is reported" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+    try expectResponse(&s, "NEW 1 1 unsigned", "OK 0\n");
+
+    const snapshot_path = try std.fmt.allocPrint(testing.allocator, "{s}/snapshot.bin", .{data_dir});
+    defer testing.allocator.free(snapshot_path);
+    try std.Io.Dir.cwd().createDir(testing.io, snapshot_path, .default_dir);
+
+    try testing.expect(!s.deinit(testing.allocator));
+}
+
+test "persistence: WAL sync modes survive replay, torn tail, and checkpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(base_dir);
+
+    const modes = [_]store_mod.WalSync{ .page_cache, .periodic, .fsync, .io_uring };
+    for (modes, 0..) |mode, mode_i| {
+        const data_dir = try std.fmt.allocPrint(testing.allocator, "{s}/mode-{d}", .{ base_dir, mode_i });
+        defer testing.allocator.free(data_dir);
+
+        {
+            var s = Server.initPersistent(testing.allocator, testing.io, data_dir, .{ .wal_sync = mode }) catch |err| switch (err) {
+                error.IoUringUnavailable => continue,
+                else => return err,
+            };
+            try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+            try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+            try expectResponse(&s, "SETTEXT 0 0 mode", "OK\n");
+            abandonPersistentServer(&s);
+        }
+
+        const wal_path = try std.fmt.allocPrint(testing.allocator, "{s}/wal.log", .{data_dir});
+        defer testing.allocator.free(wal_path);
+        {
+            const wal = try std.Io.Dir.cwd().openFile(testing.io, wal_path, .{ .mode = .read_write });
+            defer wal.close(testing.io);
+            const len = try wal.length(testing.io);
+            try wal.writePositionalAll(testing.io, "torn", len);
+        }
+
+        {
+            var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{ .wal_sync = mode });
+            try expectResponse(&s, "SEARCH 0 10 1 2", "OK 1\nHIT 0 5 mode\n");
+            try expectResponse(&s, "ADD 0 3 4", "OK 1\n");
+            try testing.expectEqual(@as(u64, 3), s.store.?.recovery.wal_records_applied);
+            try testing.expect(s.store.?.recovery.wal_discarded_bytes >= 4);
+            try testing.expect(s.deinit(testing.allocator));
+        }
+
+        {
+            var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{ .wal_sync = mode });
+            defer _ = s.deinit(testing.allocator);
+            try testing.expect(s.store.?.recovery.snapshot_loaded);
+            try expectResponse(&s, "SEARCH 0 10 3 4", "OK 2\nHIT 1 25\nHIT 0 11 mode\n");
+        }
+    }
+}
+
+test "persistence: periodic WAL mode syncs dirty records in background" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{
+        .wal_sync = .periodic,
+        .periodic_sync_interval = std.Io.Duration.fromMilliseconds(2),
+    });
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+    try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+
+    const base_syncs = s.store.?.periodicSyncCount();
+    var attempts: usize = 0;
+    while (s.store.?.periodicSyncCount() == base_syncs and attempts < 500) : (attempts += 1) {
+        std.Io.sleep(testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(s.store.?.periodicSyncCount() > base_syncs);
+    try testing.expect(!s.store.?.isFailed());
+
+    try expectResponse(&s, "ADD 0 3 4", "OK 1\n");
+    const after_add = s.store.?.periodicSyncCount();
+    attempts = 0;
+    while (s.store.?.periodicSyncCount() == after_add and attempts < 500) : (attempts += 1) {
+        std.Io.sleep(testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(s.store.?.periodicSyncCount() > after_add);
+    try testing.expect(s.deinit(testing.allocator));
+
+    var reopened = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{
+        .wal_sync = .periodic,
+        .periodic_sync_interval = std.Io.Duration.fromMilliseconds(2),
+    });
+    defer _ = reopened.deinit(testing.allocator);
+    try expectResponse(&reopened, "SEARCH 0 10 3 4", "OK 2\nHIT 1 25\nHIT 0 11\n");
+}
+
+test "persistence: WAL write failure leaves in-memory state unchanged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data_dir = try testDataDir(&tmp);
+    defer testing.allocator.free(data_dir);
+
+    var s = try Server.initPersistent(testing.allocator, testing.io, data_dir, .{});
+    defer _ = s.deinit(testing.allocator);
+
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 0\n");
+    try expectResponse(&s, "ADD 0 1 2", "OK 0\n");
+    try expectResponse(&s, "SETTEXT 0 0 original", "OK\n");
+
+    const st = &s.store.?;
+
+    // Inject a failure inside `appendRecord` (io_uring mode without a ring).
+    st.wal_sync = .io_uring;
+    try expectResponse(&s, "NEW 2 1 unsigned", "ERR Internal\n");
+    try testing.expect(st.isFailed());
+    st.wal_sync = .page_cache;
+    st.failed = false;
+    try expectResponse(&s, "LIST", "OK 1\nCOLLECTION 0 2 1 unsigned 1\n");
+
+    st.wal_sync = .io_uring;
+    try expectResponse(&s, "ADD 0 3 4", "ERR Internal\n");
+    try testing.expect(st.isFailed());
+    st.wal_sync = .page_cache;
+    st.failed = false;
+    try expectResponse(&s, "LIST", "OK 1\nCOLLECTION 0 2 1 unsigned 1\n");
+    try expectResponse(&s, "SEARCH 0 10 1 2", "OK 1\nHIT 0 5 original\n");
+
+    st.wal_sync = .io_uring;
+    try expectResponse(&s, "SETTEXT 0 0 updated", "ERR Internal\n");
+    try testing.expect(st.isFailed());
+    st.wal_sync = .page_cache;
+    st.failed = false;
+    try expectResponse(&s, "GETTEXT 0 0", "OK original\n");
+
+    st.wal_sync = .io_uring;
+    try expectResponse(&s, "DEL 0 0", "ERR Internal\n");
+    try testing.expect(st.isFailed());
+    st.wal_sync = .page_cache;
+    st.failed = false;
+    try expectResponse(&s, "GETTEXT 0 0", "OK original\n");
+
+    st.wal_sync = .io_uring;
+    try expectResponse(&s, "DROP 0", "ERR Internal\n");
+    try testing.expect(st.isFailed());
+    st.wal_sync = .page_cache;
+    st.failed = false;
+    try expectResponse(&s, "LIST", "OK 1\nCOLLECTION 0 2 1 unsigned 1\n");
+
+    // Failed ADD did not consume vector id 1, and failed NEW did not consume handle 1.
+    try expectResponse(&s, "ADD 0 3 4", "OK 1\n");
+    try expectResponse(&s, "NEW 2 1 unsigned", "OK 1\n");
 }

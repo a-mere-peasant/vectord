@@ -11,6 +11,7 @@
 //! score: the collection exact-scores every candidate.
 
 const std = @import("std");
+const kernels = @import("kernels.zig");
 
 /// Where an id currently lives in the inverted lists. Used for O(1) deletion.
 const Location = struct {
@@ -18,7 +19,7 @@ const Location = struct {
     pos: u32,
 };
 
-const ScoredList = struct {
+pub const ScoredList = struct {
     score: f64,
     list: u32,
 };
@@ -39,6 +40,11 @@ pub const Ivf = struct {
     /// One id list per centroid.
     lists: std.ArrayList(std.ArrayList(u64)) = .empty,
 
+    /// Parallel to `lists`: cached internal collection slot for each id so
+    /// candidate reranking avoids a hash-map lookup per candidate. Stale
+    /// slots are still verified against `alive` and `slot_id`.
+    slot_lists: std.ArrayList(std.ArrayList(u32)) = .empty,
+
     /// id -> list position, kept in sync with `lists` for eager deletes.
     locations: std.AutoHashMapUnmanaged(u64, Location) = .empty,
 
@@ -58,18 +64,25 @@ pub const Ivf = struct {
         errdefer lists.deinit(gpa);
         for (0..nlist) |_| lists.appendAssumeCapacity(.empty);
 
+        var slot_lists = try std.ArrayList(std.ArrayList(u32)).initCapacity(gpa, nlist);
+        errdefer slot_lists.deinit(gpa);
+        for (0..nlist) |_| slot_lists.appendAssumeCapacity(.empty);
+
         return .{
             .dims = dims,
             .nlist = nlist,
             .nprobe = @max(1, @min(nprobe, nlist)),
             .centroids = .fromOwnedSlice(centroids),
             .lists = lists,
+            .slot_lists = slot_lists,
         };
     }
 
     pub fn deinit(self: *Ivf, gpa: std.mem.Allocator) void {
         for (self.lists.items) |*list| list.deinit(gpa);
         self.lists.deinit(gpa);
+        for (self.slot_lists.items) |*slist| slist.deinit(gpa);
+        self.slot_lists.deinit(gpa);
         self.centroids.deinit(gpa);
         self.locations.deinit(gpa);
         self.* = .{
@@ -143,13 +156,10 @@ pub const Ivf = struct {
 
         var best: u32 = 0;
         var best_dist: f64 = std.math.inf(f64);
+        const dims = self.dims;
         for (0..self.nlist) |i| {
-            const base = i * self.dims;
-            var dist: f64 = 0;
-            for (point, 0..) |v, d| {
-                const diff = v - self.centroids.items[base + d];
-                dist += diff * diff;
-            }
+            const centroid = self.centroids.items[i * dims ..][0..dims];
+            const dist = kernels.sqDistF64(point, centroid);
             if (dist < best_dist) {
                 best_dist = dist;
                 best = @intCast(i);
@@ -158,24 +168,28 @@ pub const Ivf = struct {
         return best;
     }
 
-    /// Appends `id` to the selected list and records its location.
-    pub fn addId(self: *Ivf, gpa: std.mem.Allocator, list_idx: u32, id: u64) !void {
+    /// Appends `id` (and its cached collection `slot`) to the selected list
+    /// and records its location.
+    pub fn addId(self: *Ivf, gpa: std.mem.Allocator, list_idx: u32, id: u64, slot: u32) !void {
         std.debug.assert(list_idx < self.nlist);
         const list = &self.lists.items[list_idx];
+        const slist = &self.slot_lists.items[list_idx];
         const pos: u32 = @intCast(list.items.len);
 
         try list.append(gpa, id);
-        self.locations.put(gpa, id, .{ .list = list_idx, .pos = pos }) catch |err| {
-            _ = list.pop();
-            return err;
-        };
+        errdefer _ = list.pop();
+        try slist.append(gpa, slot);
+        errdefer _ = slist.pop();
+        try self.locations.put(gpa, id, .{ .list = list_idx, .pos = pos });
     }
 
     /// Removes `id` from its list. Returns false if it was not indexed.
     pub fn removeId(self: *Ivf, id: u64) bool {
         const loc = self.locations.get(id) orelse return false;
         const list = &self.lists.items[loc.list];
+        const slist = &self.slot_lists.items[loc.list];
         _ = list.swapRemove(@intCast(loc.pos));
+        _ = slist.swapRemove(@intCast(loc.pos));
 
         if (loc.pos < list.items.len) {
             const moved = list.items[loc.pos];
@@ -187,6 +201,68 @@ pub const Ivf = struct {
         return true;
     }
 
+    /// Writes the `probe` nearest centroid indices into `out` (up to `nprobe`).
+    /// Uses a bounded insertion scan when `probe` is much smaller than `nlist`
+    /// to avoid sorting all centroids on every query.
+    pub fn selectProbeLists(self: *const Ivf, query: []const f64, out: []u32) usize {
+        std.debug.assert(query.len == self.dims);
+        const probe = @min(@min(self.nprobe, self.nlist), @as(u32, @intCast(out.len)));
+        if (probe == 0) return 0;
+
+        const dims = self.dims;
+        var scores: [64]f64 = undefined;
+        if (probe <= scores.len) {
+            var len: usize = 0;
+            for (0..self.nlist) |i| {
+                const dist = kernels.sqDistF64(query, self.centroids.items[i * dims ..][0..dims]);
+                if (len < probe) {
+                    var pos = len;
+                    while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
+                        scores[pos] = scores[pos - 1];
+                        out[pos] = out[pos - 1];
+                    }
+                    scores[pos] = dist;
+                    out[pos] = @intCast(i);
+                    len += 1;
+                } else if (dist < scores[len - 1]) {
+                    var pos = len - 1;
+                    while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
+                        scores[pos] = scores[pos - 1];
+                        out[pos] = out[pos - 1];
+                    }
+                    scores[pos] = dist;
+                    out[pos] = @intCast(i);
+                }
+            }
+            return len;
+        }
+
+        // Larger nprobe: caller should use `selectProbeListsAlloc`.
+        unreachable;
+    }
+
+    /// Allocates and returns the `nprobe` nearest list indices. Used only when
+    /// `nprobe > 64` (small probes use the zero-alloc `selectProbeLists`).
+    pub fn selectProbeListsAlloc(self: *const Ivf, gpa: std.mem.Allocator, query: []const f64) ![]u32 {
+        std.debug.assert(query.len == self.dims);
+        const scored = try gpa.alloc(ScoredList, self.nlist);
+        defer gpa.free(scored);
+
+        const dims = self.dims;
+        for (0..self.nlist) |i| {
+            scored[i] = .{
+                .score = kernels.sqDistF64(query, self.centroids.items[i * dims ..][0..dims]),
+                .list = @intCast(i),
+            };
+        }
+        std.mem.sort(ScoredList, scored, {}, scoreAsc);
+
+        const probe = @min(self.nprobe, self.nlist);
+        const out = try gpa.alloc(u32, probe);
+        for (0..probe) |i| out[i] = scored[i].list;
+        return out;
+    }
+
     /// Appends the ids from the `nprobe` nearest lists. The caller exact-scores
     /// and filters these candidates, so stale/dead ids are harmless here.
     pub fn gatherCandidates(
@@ -195,25 +271,16 @@ pub const Ivf = struct {
         query: []const f64,
         out: *std.ArrayList(u64),
     ) !void {
-        std.debug.assert(query.len == self.dims);
-
-        const scored = try gpa.alloc(ScoredList, self.nlist);
-        defer gpa.free(scored);
-
-        for (0..self.nlist) |i| {
-            const base = i * self.dims;
-            var dist: f64 = 0;
-            for (query, 0..) |v, d| {
-                const diff = v - self.centroids.items[base + d];
-                dist += diff * diff;
-            }
-            scored[i] = .{ .score = dist, .list = @intCast(i) };
-        }
-        std.mem.sort(ScoredList, scored, {}, scoreAsc);
-
+        var stack_lists: [64]u32 = undefined;
         const probe = @min(self.nprobe, self.nlist);
-        for (scored[0..probe]) |entry| {
-            try out.appendSlice(gpa, self.lists.items[entry.list].items);
+        const list_ids = if (probe <= stack_lists.len)
+            stack_lists[0..self.selectProbeLists(query, &stack_lists)]
+        else
+            try self.selectProbeListsAlloc(gpa, query);
+        defer if (probe > stack_lists.len) gpa.free(list_ids);
+
+        for (list_ids) |list_idx| {
+            try out.appendSlice(gpa, self.lists.items[list_idx].items);
         }
     }
 };
@@ -243,7 +310,7 @@ test "IVF trains, assigns, probes, and removes ids" {
     try testing.expect(zero_list != ten_list);
 
     for (0..count) |i| {
-        try index.addId(testing.allocator, index.nearest(points[i * dims ..][0..dims]), i);
+        try index.addId(testing.allocator, index.nearest(points[i * dims ..][0..dims]), i, @intCast(i));
     }
 
     var candidates: std.ArrayList(u64) = .empty;

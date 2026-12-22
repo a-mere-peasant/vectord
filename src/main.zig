@@ -96,15 +96,24 @@ fn onShutdownSignal(_: posix.SIG) callconv(.c) void {
 
 fn printUsage() void {
     std.debug.print(
-        "usage: vectord [--data-dir DIR] [--fsync] [socket-path]\n" ++
-            "  --data-dir DIR  enable snapshot + WAL persistence in DIR\n" ++
-            "  --fsync         fsync every WAL record (with --data-dir)\n" ++
-            "  socket-path     Unix socket path (default: {s})\n",
+        "usage: vectord [--data-dir DIR] [--wal-sync=MODE] [socket-path]\n" ++
+            "  --data-dir DIR     enable snapshot + WAL persistence in DIR\n" ++
+            "  --wal-sync=MODE    WAL durability: page-cache (default), periodic, fsync, io_uring\n" ++
+            "  --fsync            compatibility alias for --wal-sync=fsync\n" ++
+            "  socket-path        Unix socket path (default: {s})\n",
         .{default_socket_path},
     );
 }
 
-/// `vectord [--data-dir DIR] [--fsync] [socket-path]`
+fn parseWalSync(value: []const u8) ?vectord.store.WalSync {
+    if (std.mem.eql(u8, value, "page-cache")) return .page_cache;
+    if (std.mem.eql(u8, value, "periodic")) return .periodic;
+    if (std.mem.eql(u8, value, "fsync")) return .fsync;
+    if (std.mem.eql(u8, value, "io_uring")) return .io_uring;
+    return null;
+}
+
+/// `vectord [--data-dir DIR] [--wal-sync=MODE] [socket-path]`
 ///
 /// Runs in the foreground on a Unix domain socket, serving the line protocol
 /// defined in `proto.zig` with one thread per connection. Commands share the
@@ -121,11 +130,16 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
+    var exit_code: u8 = 0;
+    // Declared early so it runs after the resource-cleanup defers.
+    defer if (exit_code != 0) std.process.exit(exit_code);
+
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var socket_path: []const u8 = default_socket_path;
     var socket_set = false;
     var data_dir: ?[]const u8 = null;
-    var fsync = false;
+    var wal_sync: vectord.store.WalSync = .page_cache;
+    var wal_sync_set = false;
 
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
@@ -144,7 +158,25 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         if (std.mem.eql(u8, arg, "--fsync")) {
-            fsync = true;
+            wal_sync = .fsync;
+            wal_sync_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--wal-sync") or std.mem.startsWith(u8, arg, "--wal-sync=")) {
+            const value: []const u8 = if (std.mem.eql(u8, arg, "--wal-sync")) blk: {
+                arg_i += 1;
+                if (arg_i >= args.len) {
+                    printUsage();
+                    std.process.exit(2);
+                }
+                break :blk args[arg_i];
+            } else arg["--wal-sync=".len..];
+            wal_sync = parseWalSync(value) orelse {
+                std.debug.print("vectord: unknown --wal-sync mode {s}\n", .{value});
+                printUsage();
+                std.process.exit(2);
+            };
+            wal_sync_set = true;
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--")) {
@@ -160,8 +192,8 @@ pub fn main(init: std.process.Init) !void {
         socket_path = arg;
         socket_set = true;
     }
-    if (fsync and data_dir == null) {
-        std.debug.print("vectord: --fsync requires --data-dir\n", .{});
+    if (wal_sync_set and data_dir == null) {
+        std.debug.print("vectord: --fsync/--wal-sync requires --data-dir\n", .{});
         printUsage();
         std.process.exit(2);
     }
@@ -185,20 +217,37 @@ pub fn main(init: std.process.Init) !void {
     posix.sigaction(.TERM, &signal_action, null);
 
     var server = if (data_dir) |dir| blk: {
-        const persistent = vectord.proto.Server.initPersistent(gpa, io, dir, .{ .fsync = fsync }) catch |err| {
+        const persistent = vectord.proto.Server.initPersistent(gpa, io, dir, .{ .wal_sync = wal_sync }) catch |err| {
             switch (err) {
                 error.DataDirLocked => std.debug.print("vectord: data dir {s} is already in use by another process\n", .{dir}),
+                error.IoUringUnavailable => std.debug.print("vectord: io_uring WAL sync is unavailable on this system\n", .{}),
                 else => std.debug.print("vectord: could not open data dir {s}: {s}\n", .{ dir, @errorName(err) }),
             }
             std.process.exit(1);
         };
         std.debug.print(
-            "vectord: persistence enabled at {s}{s}\n",
-            .{ dir, if (fsync) " (fsync every record)" else "" },
+            "vectord: persistence enabled at {s} (wal-sync={s})\n",
+            .{ dir, @tagName(wal_sync) },
         );
+        if (persistent.store) |st| {
+            const rec = st.recovery;
+            std.debug.print(
+                "vectord: recovery snapshot={s} collections={d} wal_applied={d} wal_skipped={d} wal_discarded_bytes={d}\n",
+                .{
+                    if (rec.snapshot_loaded) "loaded" else "none",
+                    rec.collections,
+                    rec.wal_records_applied,
+                    rec.wal_records_skipped,
+                    rec.wal_discarded_bytes,
+                },
+            );
+        }
         break :blk persistent;
     } else try vectord.proto.Server.init(gpa);
-    defer server.deinit(gpa);
+    var server_deinited = false;
+    defer if (!server_deinited) {
+        _ = server.deinit(gpa);
+    };
 
     var connections = ConnectionSet.init(io);
     defer connections.deinit(gpa);
@@ -275,6 +324,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("vectord: shutting down\n", .{});
     connections.beginShutdown();
     connections.wait();
+
+    const checkpoint_ok = server.deinit(gpa);
+    server_deinited = true;
+    if (!checkpoint_ok) exit_code = 1;
 }
 
 fn connectionThread(server: *vectord.proto.Server, gpa: std.mem.Allocator, io: std.Io, stream: net.Stream, connections: *ConnectionSet) void {

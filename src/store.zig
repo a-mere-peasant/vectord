@@ -3,8 +3,9 @@
 //! The store is a conventional snapshot + write-ahead log:
 //!
 //!  * Every acknowledged mutation appends one length-prefixed, checksummed
-//!    record to `wal.log` (written through the kernel; optionally fsynced on
-//!    every record with `--fsync`).
+//!    record to `wal.log` (page-cache by default, periodically synced through
+//!    `--wal-sync=periodic`, or written/synced through `--wal-sync=fsync` or
+//!    `--wal-sync=io_uring`).
 //!  * `snapshot.bin` is an atomic, checksummed copy of all live state plus
 //!    the last applied WAL sequence number.
 //!  * Shutdown and compaction write a fresh snapshot and truncate the WAL.
@@ -27,6 +28,8 @@ const snapshot_version: u32 = 1;
 const wal_header_len: usize = 16;
 const wal_max_payload: usize = 1024 * 1024;
 const wal_compact_bytes: u64 = 64 * 1024 * 1024;
+const checkpoint_retry_min_bytes: u64 = 4 * 1024 * 1024;
+const checkpoint_retry_max_bytes: u64 = 64 * 1024 * 1024;
 
 const record_new_collection: u8 = 1;
 const record_add_vector: u8 = 2;
@@ -40,6 +43,7 @@ pub const StoreError = error{
     PersistenceFailed,
     CorruptPersistence,
     DataDirLocked,
+    IoUringUnavailable,
 };
 
 /// Errors possible after startup for a normal persisted mutation/checkpoint.
@@ -48,11 +52,226 @@ pub const StoreWriteError = error{
     PersistenceFailed,
 };
 
-pub const Options = struct {
-    /// Call `fsync` after every WAL record. Off by default: records are still
-    /// written to the OS page cache, which survives a process crash.
-    fsync: bool = false,
+pub const WalSync = enum {
+    /// Write WAL records to the OS page cache. Survives process crashes but
+    /// not necessarily a power loss.
+    page_cache,
+    /// Acknowledge mutations after their WAL record reaches the OS page cache,
+    /// then fsync dirty WAL data from a background thread every interval. This
+    /// keeps page-cache acknowledgment latency while bounding (rather than
+    /// eliminating) the power-loss window.
+    periodic,
+    /// Write and fsync every WAL record before acknowledging it.
+    fsync,
+    /// Link each WAL write with an io_uring fsync and wait for both
+    /// completions before acknowledging the mutation.
+    io_uring,
 };
+
+pub const Options = struct {
+    /// WAL write/sync durability mode. Defaults to page-cache writes.
+    wal_sync: WalSync = .page_cache,
+    /// Background sync cadence for `.periodic`; must be positive.
+    periodic_sync_interval: std.Io.Duration = std.Io.Duration.fromMilliseconds(10),
+};
+
+pub const RecoveryStats = struct {
+    snapshot_loaded: bool = false,
+    collections: usize = 0,
+    wal_records_applied: u64 = 0,
+    wal_records_skipped: u64 = 0,
+    wal_discarded_bytes: u64 = 0,
+};
+
+const WalRing = struct {
+    ring: std.os.linux.IoUring,
+
+    fn init() error{IoUringUnavailable}!WalRing {
+        if (builtin.os.tag != .linux) return error.IoUringUnavailable;
+        const linux = std.os.linux;
+        var ring = linux.IoUring.init(8, 0) catch return error.IoUringUnavailable;
+        errdefer ring.deinit();
+
+        // Smoke-test enter under the current seccomp/sandbox policy so startup
+        // fails clearly instead of discovering the problem on the first write.
+        _ = ring.nop(0) catch return error.IoUringUnavailable;
+        const submitted = ring.submit() catch return error.IoUringUnavailable;
+        if (submitted != 1) return error.IoUringUnavailable;
+        const cqe = ring.copy_cqe() catch return error.IoUringUnavailable;
+        if (cqe.res < 0) return error.IoUringUnavailable;
+        return .{ .ring = ring };
+    }
+
+    fn deinit(self: *WalRing) void {
+        self.ring.deinit();
+    }
+
+    fn writeAllAndSync(
+        self: *WalRing,
+        fd: std.os.linux.fd_t,
+        data: []const u8,
+        offset: u64,
+    ) error{PersistenceFailed}!void {
+        var written: usize = 0;
+        while (written < data.len) {
+            const chunk = data[written..];
+            const write_sqe = self.ring.write(1, fd, chunk, offset + written) catch return error.PersistenceFailed;
+            write_sqe.link_next();
+            _ = self.ring.fsync(2, fd, 0) catch return error.PersistenceFailed;
+            const submitted = self.ring.submit() catch return error.PersistenceFailed;
+            if (submitted != 2) return error.PersistenceFailed;
+
+            var write_res: ?i32 = null;
+            var fsync_res: ?i32 = null;
+            while (write_res == null or fsync_res == null) {
+                const cqe = self.ring.copy_cqe() catch return error.PersistenceFailed;
+                switch (cqe.user_data) {
+                    1 => write_res = cqe.res,
+                    2 => fsync_res = cqe.res,
+                    else => return error.PersistenceFailed,
+                }
+            }
+
+            const wr = write_res.?;
+            const fr = fsync_res.?;
+            if (wr <= 0) return error.PersistenceFailed;
+            const progress: usize = @intCast(wr);
+            if (progress > chunk.len) return error.PersistenceFailed;
+            if (fr < 0) return error.PersistenceFailed;
+            written += progress;
+        }
+    }
+
+    fn sync(self: *WalRing, fd: std.os.linux.fd_t) error{PersistenceFailed}!void {
+        _ = self.ring.fsync(1, fd, 0) catch return error.PersistenceFailed;
+        const submitted = self.ring.submit() catch return error.PersistenceFailed;
+        if (submitted != 1) return error.PersistenceFailed;
+        const cqe = self.ring.copy_cqe() catch return error.PersistenceFailed;
+        if (cqe.user_data != 1 or cqe.res < 0) return error.PersistenceFailed;
+    }
+};
+
+/// Background WAL syncer for `.periodic` mode. Allocated separately from the
+/// `Store` because the store value moves while being returned/installed.
+const PeriodicSyncer = struct {
+    io: std.Io,
+    wal_file: std.Io.File,
+    interval: std.Io.Duration,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    /// Serializes actual WAL fsyncs with checkpoint truncation.
+    wal_io_mutex: std.Io.Mutex = .init,
+    dirty: bool = false,
+    stop: bool = false,
+    failed: std.atomic.Value(bool) = .init(false),
+    sync_count: std.atomic.Value(u64) = .init(0),
+    thread: std.Thread = undefined,
+
+    fn create(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        wal_file: std.Io.File,
+        interval: std.Io.Duration,
+    ) StoreError!*PeriodicSyncer {
+        const self = gpa.create(PeriodicSyncer) catch return error.OutOfMemory;
+        self.* = .{
+            .io = io,
+            .wal_file = wal_file,
+            .interval = interval,
+        };
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
+            gpa.destroy(self);
+            return error.PersistenceFailed;
+        };
+        return self;
+    }
+
+    fn destroy(self: *PeriodicSyncer, gpa: std.mem.Allocator) void {
+        const io = self.io;
+        self.mutex.lockUncancelable(io);
+        self.stop = true;
+        self.cond.signal(io);
+        self.mutex.unlock(io);
+        self.thread.join();
+        gpa.destroy(self);
+    }
+
+    fn markDirty(self: *PeriodicSyncer) void {
+        const io = self.io;
+        self.mutex.lockUncancelable(io);
+        const was_dirty = self.dirty;
+        self.dirty = true;
+        self.mutex.unlock(io);
+        if (!was_dirty) self.cond.signal(io);
+    }
+
+    /// Truncates and syncs the WAL as part of a successful checkpoint, while
+    /// excluding the background syncer from the file operation.
+    fn truncateAndSync(self: *PeriodicSyncer, file: *const std.Io.File) error{PersistenceFailed}!void {
+        const io = self.io;
+        self.wal_io_mutex.lockUncancelable(io);
+        defer self.wal_io_mutex.unlock(io);
+
+        file.setLength(io, 0) catch return error.PersistenceFailed;
+        file.sync(io) catch return error.PersistenceFailed;
+
+        self.mutex.lockUncancelable(io);
+        self.dirty = false;
+        self.failed.store(false, .release);
+        self.mutex.unlock(io);
+    }
+
+    fn run(self: *PeriodicSyncer) void {
+        const io = self.io;
+        self.mutex.lockUncancelable(io);
+        while (true) {
+            while (!self.stop and !self.dirty) {
+                self.cond.waitUncancelable(io, &self.mutex);
+            }
+            if (self.stop) break;
+
+            // Coalesce writes that arrive before the interval expires.
+            const timeout: std.Io.Timeout = .{ .duration = .{
+                .raw = self.interval,
+                .clock = .awake,
+            } };
+            self.cond.waitTimeout(io, &self.mutex, timeout) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    if (self.stop) break;
+                    continue;
+                },
+            };
+            if (self.stop) break;
+            if (!self.dirty) continue; // checkpoint cleared the dirty state
+
+            self.dirty = false;
+            self.mutex.unlock(io);
+
+            self.wal_io_mutex.lockUncancelable(io);
+            const sync_result = self.wal_file.sync(io);
+            self.wal_io_mutex.unlock(io);
+
+            if (sync_result) |_| {
+                _ = self.sync_count.fetchAdd(1, .monotonic);
+            } else |_| {
+                self.failed.store(true, .release);
+            }
+
+            self.mutex.lockUncancelable(io);
+        }
+        self.mutex.unlock(io);
+    }
+};
+
+fn writeLockInfo(lock_file: std.Io.File, io: std.Io) void {
+    const pid: i64 = if (builtin.os.tag == .linux) @intCast(std.os.linux.getpid()) else 0;
+    const started_s: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    var buf: [128]u8 = undefined;
+    const info = std.fmt.bufPrint(&buf, "pid={d} started_s={d}\n", .{ pid, started_s }) catch return;
+    lock_file.setLength(io, 0) catch return;
+    lock_file.writePositionalAll(io, info, 0) catch return;
+}
 
 const SnapshotWriter = struct {
     w: *std.Io.Writer,
@@ -75,10 +294,15 @@ pub const Store = struct {
     dir: std.Io.Dir,
     lock_file: std.Io.File,
     wal_file: std.Io.File,
+    ring: ?WalRing = null,
+    periodic: ?*PeriodicSyncer = null,
+    wal_sync: WalSync = .page_cache,
     wal_offset: u64 = 0,
     last_seq: u64 = 0,
-    sync_each: bool = false,
     failed: bool = false,
+    checkpoint_backoff_bytes: u64 = 0,
+    checkpoint_retry_offset: u64 = 0,
+    recovery: RecoveryStats = .{},
     payload: std.ArrayList(u8) = .empty,
     record: std.ArrayList(u8) = .empty,
 
@@ -93,6 +317,9 @@ pub const Store = struct {
         options: Options,
     ) StoreError!Store {
         if (data_dir.len == 0) return error.PersistenceFailed;
+        if (options.wal_sync == .periodic and options.periodic_sync_interval.nanoseconds <= 0) {
+            return error.PersistenceFailed;
+        }
 
         const cwd = std.Io.Dir.cwd();
         // `iterate` avoids O_PATH on Linux, so the handle can be fsynced after
@@ -112,13 +339,15 @@ pub const Store = struct {
             else => return error.PersistenceFailed,
         };
         errdefer lock_file.close(io);
+        // Contents are diagnostic only; they are not part of the lock protocol.
+        writeLockInfo(lock_file, io);
 
         var self: Store = .{
             .io = io,
             .dir = dir,
             .lock_file = lock_file,
             .wal_file = undefined,
-            .sync_each = options.fsync,
+            .wal_sync = options.wal_sync,
         };
         errdefer self.payload.deinit(gpa);
         errdefer self.record.deinit(gpa);
@@ -132,7 +361,21 @@ pub const Store = struct {
         errdefer wal_file.close(io);
         self.wal_file = wal_file;
 
+        if (options.wal_sync == .io_uring) {
+            self.ring = WalRing.init() catch |err| return @as(StoreError, err);
+        }
+        errdefer if (self.ring) |*ring| ring.deinit();
+
         try self.replayWal(gpa, database, live);
+
+        if (options.wal_sync == .periodic) {
+            self.periodic = try PeriodicSyncer.create(
+                gpa,
+                io,
+                wal_file,
+                options.periodic_sync_interval,
+            );
+        }
         return self;
     }
 
@@ -140,16 +383,51 @@ pub const Store = struct {
     /// snapshot call `checkpoint` first (the server does this on graceful
     /// shutdown); calling `deinit` alone simulates a crash.
     pub fn deinit(self: *Store, gpa: std.mem.Allocator) void {
+        if (self.periodic) |periodic| {
+            periodic.destroy(gpa);
+            self.periodic = null;
+        }
         self.payload.deinit(gpa);
         self.record.deinit(gpa);
+        if (self.ring) |*ring| ring.deinit();
         self.wal_file.close(self.io);
         self.lock_file.close(self.io);
         self.dir.close(self.io);
         self.* = undefined;
     }
 
+    pub fn isFailed(self: *const Store) bool {
+        if (self.failed) return true;
+        if (self.periodic) |periodic| return periodic.failed.load(.acquire);
+        return false;
+    }
+
+    /// Number of completed background WAL syncs in `.periodic` mode.
+    pub fn periodicSyncCount(self: *const Store) u64 {
+        const periodic = self.periodic orelse return 0;
+        return periodic.sync_count.load(.acquire);
+    }
+
     pub fn shouldCompact(self: *const Store) bool {
-        return !self.failed and self.wal_offset >= wal_compact_bytes;
+        return !self.isFailed() and
+            self.wal_offset >= wal_compact_bytes and
+            self.wal_offset >= self.checkpoint_retry_offset;
+    }
+
+    fn noteCheckpointFailure(self: *Store) void {
+        self.checkpoint_backoff_bytes = if (self.checkpoint_backoff_bytes == 0)
+            checkpoint_retry_min_bytes
+        else
+            @min(self.checkpoint_backoff_bytes * 2, checkpoint_retry_max_bytes);
+        self.checkpoint_retry_offset = self.wal_offset +| self.checkpoint_backoff_bytes;
+    }
+
+    fn syncWal(self: *Store) StoreWriteError!void {
+        if (self.ring) |*ring| {
+            ring.sync(self.wal_file.handle) catch return error.PersistenceFailed;
+        } else {
+            self.wal_file.sync(self.io) catch return error.PersistenceFailed;
+        }
     }
 
     pub fn logNewCollection(
@@ -238,17 +516,29 @@ pub const Store = struct {
     ) StoreWriteError!void {
         // The snapshot (including its parent-directory fsync) must be durable
         // before the WAL can be discarded.
-        self.writeSnapshotFile(database, live) catch return error.PersistenceFailed;
-        self.wal_file.setLength(self.io, 0) catch {
-            self.failed = true;
+        self.writeSnapshotFile(database, live) catch {
+            self.noteCheckpointFailure();
             return error.PersistenceFailed;
         };
-        self.wal_file.sync(self.io) catch {
-            self.failed = true;
-            return error.PersistenceFailed;
-        };
+        if (self.periodic) |periodic| {
+            periodic.truncateAndSync(&self.wal_file) catch {
+                self.failed = true;
+                return error.PersistenceFailed;
+            };
+        } else {
+            self.wal_file.setLength(self.io, 0) catch {
+                self.failed = true;
+                return error.PersistenceFailed;
+            };
+            self.syncWal() catch {
+                self.failed = true;
+                return error.PersistenceFailed;
+            };
+        }
         self.wal_offset = 0;
         self.failed = false;
+        self.checkpoint_backoff_bytes = 0;
+        self.checkpoint_retry_offset = 0;
     }
 
     fn syncDir(self: *const Store) StoreWriteError!void {
@@ -269,7 +559,7 @@ pub const Store = struct {
     }
 
     fn appendRecord(self: *Store, gpa: std.mem.Allocator, payload: []const u8) StoreWriteError!void {
-        if (self.failed) return error.PersistenceFailed;
+        if (self.isFailed()) return error.PersistenceFailed;
         if (payload.len == 0 or payload.len > wal_max_payload) return error.PersistenceFailed;
         const seq = self.last_seq + 1;
         if (seq == 0) return error.PersistenceFailed;
@@ -287,18 +577,38 @@ pub const Store = struct {
         std.mem.writeInt(u32, self.record.items[12..16], crc.final(), .little);
         @memcpy(self.record.items[wal_header_len..], payload);
 
-        self.wal_file.writePositionalAll(self.io, self.record.items, self.wal_offset) catch {
-            self.failed = true;
-            return error.PersistenceFailed;
-        };
-        self.wal_offset += @intCast(self.record.items.len);
-        self.last_seq = seq;
-
-        if (self.sync_each) {
-            self.wal_file.sync(self.io) catch {
+        const record_len = self.record.items.len;
+        if (self.wal_sync == .io_uring) {
+            if (self.ring) |*ring| {
+                ring.writeAllAndSync(self.wal_file.handle, self.record.items, self.wal_offset) catch {
+                    self.failed = true;
+                    return error.PersistenceFailed;
+                };
+            } else {
+                self.failed = true;
+                return error.PersistenceFailed;
+            }
+        } else {
+            self.wal_file.writePositionalAll(self.io, self.record.items, self.wal_offset) catch {
                 self.failed = true;
                 return error.PersistenceFailed;
             };
+            if (self.wal_sync == .fsync) {
+                self.wal_file.sync(self.io) catch {
+                    self.failed = true;
+                    return error.PersistenceFailed;
+                };
+            }
+        }
+        self.wal_offset += @intCast(record_len);
+        self.last_seq = seq;
+        if (self.wal_sync == .periodic) {
+            if (self.periodic) |periodic| {
+                periodic.markDirty();
+            } else {
+                self.failed = true;
+                return error.PersistenceFailed;
+            }
         }
     }
 
@@ -316,6 +626,7 @@ pub const Store = struct {
             return error.PersistenceFailed;
         };
         defer gpa.free(data);
+        self.recovery.snapshot_loaded = true;
 
         // Magic(8) + version(4) + last_seq(8) + slot_count(4) + checksum(4)
         if (data.len < 8 + 4 + 8 + 4 + 4) return error.CorruptPersistence;
@@ -425,6 +736,8 @@ pub const Store = struct {
         var file_reader = self.wal_file.reader(self.io, &read_buf);
         const r = &file_reader.interface;
         var valid_end: u64 = 0;
+        var applied: u64 = 0;
+        var skipped: u64 = 0;
 
         while (true) {
             const header = r.takeArray(wal_header_len) catch |err| switch (err) {
@@ -455,14 +768,21 @@ pub const Store = struct {
                     else => return error.CorruptPersistence,
                 };
                 self.last_seq = seq;
+                applied += 1;
+            } else {
+                skipped += 1;
             }
             valid_end += wal_header_len + @as(u64, payload_len);
         }
 
+        if (file_len > valid_end) self.recovery.wal_discarded_bytes = file_len - valid_end;
         if (file_len != valid_end) {
             self.wal_file.setLength(self.io, valid_end) catch return error.PersistenceFailed;
-            self.wal_file.sync(self.io) catch return error.PersistenceFailed;
+            self.syncWal() catch return error.PersistenceFailed;
         }
+        self.recovery.wal_records_applied = applied;
+        self.recovery.wal_records_skipped = skipped;
+        self.recovery.collections = live.items.len;
         self.wal_offset = valid_end;
     }
 
