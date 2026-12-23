@@ -26,7 +26,7 @@ inline fn loadElement(comptime T: type, ptr: [*]const u8) T {
     return @as(*align(1) const T, @ptrCast(ptr)).*;
 }
 
-inline fn loadF64Vector(comptime V: type, ptr: [*]const f64) V {
+inline fn loadF32Vector(comptime V: type, ptr: [*]const f32) V {
     return @as(*align(1) const V, @ptrCast(ptr)).*;
 }
 
@@ -54,26 +54,28 @@ inline fn pairwiseDotI16ToI32(av: @Vector(16, i16), bv: @Vector(16, i16)) @Vecto
     return ae * be + ao * bo;
 }
 
-/// Squared L2 distance between two matching `f64` slices using SIMD FMA.
-pub fn sqDistF64(a: []const f64, b: []const f64) f64 {
+/// Squared L2 distance between two matching `f32` slices using SIMD FMA.
+/// Uses 8-lane vectors (matching AVX2 `vfmadd231ps` width) with two independent
+/// accumulators; returns `f32` for the advisory IVF coarse partition.
+pub fn sqDistF32(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
 
-    const lanes = 4;
-    const V = @Vector(lanes, f64);
+    const lanes = 8;
+    const V = @Vector(lanes, f32);
     var acc0: V = @splat(0);
     var acc1: V = @splat(0);
     var i: usize = 0;
     while (i + lanes * 2 <= a.len) : (i += lanes * 2) {
-        const d0 = loadF64Vector(V, a.ptr + i) - loadF64Vector(V, b.ptr + i);
-        const d1 = loadF64Vector(V, a.ptr + i + lanes) - loadF64Vector(V, b.ptr + i + lanes);
+        const d0 = loadF32Vector(V, a.ptr + i) - loadF32Vector(V, b.ptr + i);
+        const d1 = loadF32Vector(V, a.ptr + i + lanes) - loadF32Vector(V, b.ptr + i + lanes);
         acc0 = @mulAdd(V, d0, d0, acc0);
         acc1 = @mulAdd(V, d1, d1, acc1);
     }
     while (i + lanes <= a.len) : (i += lanes) {
-        const d = loadF64Vector(V, a.ptr + i) - loadF64Vector(V, b.ptr + i);
+        const d = loadF32Vector(V, a.ptr + i) - loadF32Vector(V, b.ptr + i);
         acc0 = @mulAdd(V, d, d, acc0);
     }
-    var sum: f64 = @reduce(.Add, acc0 + acc1);
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
     while (i < a.len) : (i += 1) {
         const d = a[i] - b[i];
         sum += d * d;

@@ -30,7 +30,7 @@ zig build test                  # run the test suite
 ## Run
 
 ```sh
-./zig-out/bin/vectord [--data-dir DIR] [--fsync] [socket-path]
+./zig-out/bin/vectord [--data-dir DIR] [--wal-sync=MODE] [socket-path]
 ```
 
 The socket path defaults to `/tmp/vectord.sock`. The daemon runs in the
@@ -72,17 +72,23 @@ created if needed and holds three files:
   the last snapshot.
 - `LOCK` — an advisory process lock. Only one daemon can use a data directory at
   a time; the lock is released by the OS on exit, so a leftover `LOCK` file
-  after a crash does not block restart.
+  after a crash does not block restart. Its contents record the owning pid and
+  start time for diagnostics, but are not authoritative.
 
 Every state-changing protocol command (`NEW`, `ADD`, `DEL`, `SETTEXT`, `DROP`)
 is appended to the WAL before its success response. On startup the daemon loads
-the snapshot and replays WAL records with a higher sequence number. A partial
-or corrupt tail from an interrupted write is truncated. A snapshot is written
-on graceful shutdown and whenever the WAL reaches 64 MiB; the WAL is then
-truncated. Snapshot replacement fsyncs the snapshot and the data directory
-before the WAL is truncated, and the WAL truncation is always fsynced. A crash
-between snapshot replacement and WAL truncation is safe because the snapshot
-records the last applied sequence number.
+the snapshot and replays WAL records with a higher sequence number, then prints
+a recovery summary (snapshot presence, collections, applied/skipped WAL
+records, and discarded bytes). A partial or corrupt tail from an interrupted
+write is truncated. A snapshot is written on graceful shutdown and whenever the
+WAL reaches 64 MiB; the WAL is then truncated. Snapshot replacement fsyncs the
+snapshot and the data directory before the WAL is truncated, and the WAL
+truncation is always fsynced. If a periodic snapshot fails before truncation,
+the daemon keeps serving from the WAL and backs off before retrying (4–64 MiB
+of additional WAL growth). A crash between snapshot replacement and WAL
+truncation is safe because the snapshot records the last applied sequence
+number. A failed final checkpoint on shutdown is logged and makes the daemon
+exit with a non-zero status.
 
 A corrupt snapshot, a WAL sequence gap, or invalid persisted state fails
 startup instead of loading partial state. Snapshot lengths are validated before
@@ -93,11 +99,20 @@ text payloads survive restarts. The advisory IVF index is **not** persisted:
 after a restart `INDEX ... STATUS` reports `none` and `SEARCH_ANN` falls back to
 exact search until you rebuild it.
 
-By default WAL records are written to the operating system page cache, which
-survives a process crash (`SIGKILL`, panic) but not necessarily a power loss.
-Add `--fsync` to fsync every WAL record for power-loss durability; this trades
-write throughput for durability. Graceful shutdown always fsyncs the final
-snapshot.
+By default (`--wal-sync=page-cache`) each WAL record is written directly to the
+operating system page cache and acknowledged there, which survives a process
+crash (`SIGKILL`, panic) but not necessarily a power loss. `--wal-sync=periodic`
+keeps that per-record page-cache acknowledgement path and adds a background
+fsync of dirty WAL data every 10 ms, bounding the power-loss window to roughly
+one sync interval plus the fsync duration. A failed background sync marks the
+store failed and blocks later mutations; an already-acknowledged mutation is
+not guaranteed durable against power loss until the background sync completes.
+`--wal-sync=fsync` fsyncs every WAL record before acknowledging it; `--fsync`
+remains a compatibility alias for that mode. `--wal-sync=io_uring` uses a
+dedicated Linux io_uring ring for each WAL record: the positional write and
+fsync are linked and the command is acknowledged only after both complete. It
+fails startup rather than silently downgrading if io_uring is unavailable or
+blocked. Graceful shutdown always fsyncs the final snapshot.
 
 There are no cross-command transactions, no replication, and no built-in
 backup command: stop the daemon and copy the data directory if you need a

@@ -20,7 +20,7 @@ const Location = struct {
 };
 
 pub const ScoredList = struct {
-    score: f64,
+    score: f32,
     list: u32,
 };
 
@@ -34,8 +34,10 @@ pub const Ivf = struct {
     nlist: u32,
     nprobe: u32,
 
-    /// `nlist * dims` f64 values, row-major by list.
-    centroids: std.ArrayList(f64) = .empty,
+    /// `nlist * dims` f32 values, row-major by list. Using f32 halves centroid
+    /// memory footprint and doubles SIMD width for coarse search while keeping
+    /// exact reranking in the collection untouched.
+    centroids: std.ArrayList(f32) = .empty,
 
     /// One id list per centroid.
     lists: std.ArrayList(std.ArrayList(u64)) = .empty,
@@ -56,7 +58,7 @@ pub const Ivf = struct {
         std.debug.assert(dims > 0);
         std.debug.assert(nlist > 0);
 
-        const centroids = try gpa.alloc(f64, @as(usize, nlist) * dims);
+        const centroids = try gpa.alloc(f32, @as(usize, nlist) * dims);
         errdefer gpa.free(centroids);
         @memset(centroids, 0);
 
@@ -103,7 +105,7 @@ pub const Ivf = struct {
     pub fn train(
         self: *Ivf,
         gpa: std.mem.Allocator,
-        sample: []const f64,
+        sample: []const f32,
         count: usize,
         iterations: usize,
     ) !void {
@@ -121,6 +123,7 @@ pub const Ivf = struct {
             @memcpy(self.centroids.items[i * self.dims ..][0..self.dims], src);
         }
 
+        // Accumulate means in f64 to avoid precision loss on large integers.
         const sums = try gpa.alloc(f64, @as(usize, self.nlist) * self.dims);
         defer gpa.free(sums);
         const counts = try gpa.alloc(usize, self.nlist);
@@ -144,22 +147,22 @@ pub const Ivf = struct {
                 const inv = 1.0 / @as(f64, @floatFromInt(counts[i]));
                 const base = i * self.dims;
                 for (0..self.dims) |d| {
-                    self.centroids.items[base + d] = sums[base + d] * inv;
+                    self.centroids.items[base + d] = @floatCast(sums[base + d] * inv);
                 }
             }
         }
     }
 
     /// Returns the centroid index closest to `point` under squared L2.
-    pub fn nearest(self: *const Ivf, point: []const f64) u32 {
+    pub fn nearest(self: *const Ivf, point: []const f32) u32 {
         std.debug.assert(point.len == self.dims);
 
         var best: u32 = 0;
-        var best_dist: f64 = std.math.inf(f64);
+        var best_dist: f32 = std.math.inf(f32);
         const dims = self.dims;
         for (0..self.nlist) |i| {
             const centroid = self.centroids.items[i * dims ..][0..dims];
-            const dist = kernels.sqDistF64(point, centroid);
+            const dist = kernels.sqDistF32(point, centroid);
             if (dist < best_dist) {
                 best_dist = dist;
                 best = @intCast(i);
@@ -204,17 +207,17 @@ pub const Ivf = struct {
     /// Writes the `probe` nearest centroid indices into `out` (up to `nprobe`).
     /// Uses a bounded insertion scan when `probe` is much smaller than `nlist`
     /// to avoid sorting all centroids on every query.
-    pub fn selectProbeLists(self: *const Ivf, query: []const f64, out: []u32) usize {
+    pub fn selectProbeLists(self: *const Ivf, query: []const f32, out: []u32) usize {
         std.debug.assert(query.len == self.dims);
         const probe = @min(@min(self.nprobe, self.nlist), @as(u32, @intCast(out.len)));
         if (probe == 0) return 0;
 
         const dims = self.dims;
-        var scores: [64]f64 = undefined;
+        var scores: [64]f32 = undefined;
         if (probe <= scores.len) {
             var len: usize = 0;
             for (0..self.nlist) |i| {
-                const dist = kernels.sqDistF64(query, self.centroids.items[i * dims ..][0..dims]);
+                const dist = kernels.sqDistF32(query, self.centroids.items[i * dims ..][0..dims]);
                 if (len < probe) {
                     var pos = len;
                     while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
@@ -243,7 +246,7 @@ pub const Ivf = struct {
 
     /// Allocates and returns the `nprobe` nearest list indices. Used only when
     /// `nprobe > 64` (small probes use the zero-alloc `selectProbeLists`).
-    pub fn selectProbeListsAlloc(self: *const Ivf, gpa: std.mem.Allocator, query: []const f64) ![]u32 {
+    pub fn selectProbeListsAlloc(self: *const Ivf, gpa: std.mem.Allocator, query: []const f32) ![]u32 {
         std.debug.assert(query.len == self.dims);
         const scored = try gpa.alloc(ScoredList, self.nlist);
         defer gpa.free(scored);
@@ -251,7 +254,7 @@ pub const Ivf = struct {
         const dims = self.dims;
         for (0..self.nlist) |i| {
             scored[i] = .{
-                .score = kernels.sqDistF64(query, self.centroids.items[i * dims ..][0..dims]),
+                .score = kernels.sqDistF32(query, self.centroids.items[i * dims ..][0..dims]),
                 .list = @intCast(i),
             };
         }
@@ -268,7 +271,7 @@ pub const Ivf = struct {
     pub fn gatherCandidates(
         self: *const Ivf,
         gpa: std.mem.Allocator,
-        query: []const f64,
+        query: []const f32,
         out: *std.ArrayList(u64),
     ) !void {
         var stack_lists: [64]u32 = undefined;
@@ -289,7 +292,7 @@ const testing = std.testing;
 
 test "IVF trains, assigns, probes, and removes ids" {
     const dims = 2;
-    const points = [_]f64{
+    const points = [_]f32{
         0,  0,
         0,  1,
         1,  0,
@@ -303,8 +306,8 @@ test "IVF trains, assigns, probes, and removes ids" {
     defer index.deinit(testing.allocator);
     try index.train(testing.allocator, &points, count, 8);
 
-    const near_zero = [_]f64{ 0.2, 0.2 };
-    const near_ten = [_]f64{ 10.2, 10.2 };
+    const near_zero = [_]f32{ 0.2, 0.2 };
+    const near_ten = [_]f32{ 10.2, 10.2 };
     const zero_list = index.nearest(&near_zero);
     const ten_list = index.nearest(&near_ten);
     try testing.expect(zero_list != ten_list);

@@ -724,7 +724,7 @@ pub const Collection = struct {
         errdefer built.deinit(gpa);
 
         if (sample_count > 0) {
-            const sample = try gpa.alloc(f64, sample_count * dims);
+            const sample = try gpa.alloc(f32, sample_count * dims);
             defer gpa.free(sample);
 
             // Deterministic evenly spread sample over live slots.
@@ -734,7 +734,7 @@ pub const Collection = struct {
             while (slot < c.alive.bit_length and stored < sample_count) : (slot += 1) {
                 if (!c.alive.isSet(slot)) continue;
                 if (seen == (stored * live) / sample_count) {
-                    c.copySlotToF64(slot, sample[stored * dims ..][0..dims]);
+                    c.copySlotToF32(slot, sample[stored * dims ..][0..dims]);
                     stored += 1;
                 }
                 seen += 1;
@@ -743,13 +743,13 @@ pub const Collection = struct {
         }
 
         if (live > 0) {
-            const scratch = try gpa.alloc(f64, dims);
+            const scratch = try gpa.alloc(f32, dims);
             defer gpa.free(scratch);
 
             var slot: usize = 0;
             while (slot < c.alive.bit_length) : (slot += 1) {
                 if (!c.alive.isSet(slot)) continue;
-                c.copySlotToF64(slot, scratch);
+                c.copySlotToF32(slot, scratch);
                 try built.addId(gpa, built.nearest(scratch), c.slot_id.items[slot], @intCast(slot));
             }
         }
@@ -797,16 +797,16 @@ pub const Collection = struct {
         if (c.ivf_index) |*idx| {
             if (idx.dirty or k == 0) return c.search(gpa, query, k);
 
-            const query_f64 = try gpa.alloc(f64, query.len);
-            defer gpa.free(query_f64);
-            for (query, 0..) |elem, i| query_f64[i] = @floatFromInt(elem);
+            const query_f32 = try gpa.alloc(f32, query.len);
+            defer gpa.free(query_f32);
+            for (query, 0..) |elem, i| query_f32[i] = @floatFromInt(elem);
 
             var stack_lists: [64]u32 = undefined;
             const probe = @min(idx.nprobe, idx.nlist);
             const list_ids = if (probe <= stack_lists.len)
-                stack_lists[0..idx.selectProbeLists(query_f64, &stack_lists)]
+                stack_lists[0..idx.selectProbeLists(query_f32, &stack_lists)]
             else
-                try idx.selectProbeListsAlloc(gpa, query_f64);
+                try idx.selectProbeListsAlloc(gpa, query_f32);
             defer if (probe > stack_lists.len) gpa.free(list_ids);
 
             return c.searchIvfLists(gpa, query, k, idx, list_ids);
@@ -976,7 +976,7 @@ pub const Collection = struct {
         return top.finish();
     }
 
-    fn copySlotToF64(c: *const Collection, slot: usize, out: []f64) void {
+    fn copySlotToF32(c: *const Collection, slot: usize, out: []f32) void {
         std.debug.assert(out.len == c.size);
         const elem_size: usize = c.elem_size;
         const stride: usize = @as(usize, c.size) * elem_size;
@@ -1024,13 +1024,13 @@ pub const Collection = struct {
     fn indexAddSlot(c: *Collection, gpa: std.mem.Allocator, id: u64, slot: usize) void {
         if (c.ivf_index) |*idx| {
             if (idx.dirty) return;
-            const scratch = gpa.alloc(f64, @as(usize, c.size)) catch {
+            const scratch = gpa.alloc(f32, @as(usize, c.size)) catch {
                 idx.dirty = true;
                 return;
             };
             defer gpa.free(scratch);
 
-            c.copySlotToF64(slot, scratch);
+            c.copySlotToF32(slot, scratch);
             idx.addId(gpa, idx.nearest(scratch), id, @intCast(slot)) catch {
                 idx.dirty = true;
             };
