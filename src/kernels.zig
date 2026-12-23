@@ -3,9 +3,10 @@
 //! The storage format packs each dimension into `elem_size` little-endian
 //! bytes. On little-endian hosts those bytes can be loaded directly as vectors
 //! of the declared element type; the kernels here do that for the common
-//! 1- and 2-byte widths. Everything wider uses the generic `Collection.get`
-//! path in `db.zig`, because exact integer accumulation would need more than
-//! 64 bits.
+//! 1- and 2-byte widths (exact integer accumulation) and 4-byte widths
+//! (lossless conversion to `f64`, accumulated with SIMD FMA to match the
+//! generic path). Everything wider uses the generic `Collection.get` path in
+//! `db.zig`.
 //!
 //! All kernels take matching byte slices whose lengths are a multiple of the
 //! element width. They are only used when the host is little-endian and each
@@ -212,6 +213,55 @@ pub fn dotU16(a: []const u8, b: []const u8) u64 {
     return sum;
 }
 
+fn dotInt32F64(comptime T: type, a: []const u8, b: []const u8) f64 {
+    std.debug.assert(a.len == b.len);
+    std.debug.assert(a.len % @sizeOf(T) == 0);
+
+    const lanes = 4;
+    const lane_bytes = lanes * @sizeOf(T);
+    const VI = @Vector(lanes, T);
+    const VF = @Vector(lanes, f64);
+
+    var acc0: VF = @splat(0);
+    var acc1: VF = @splat(0);
+    var i: usize = 0;
+    while (i + lane_bytes * 2 <= a.len) : (i += lane_bytes * 2) {
+        const av0: VF = @floatFromInt(loadVector(VI, a.ptr + i));
+        const bv0: VF = @floatFromInt(loadVector(VI, b.ptr + i));
+        const av1: VF = @floatFromInt(loadVector(VI, a.ptr + i + lane_bytes));
+        const bv1: VF = @floatFromInt(loadVector(VI, b.ptr + i + lane_bytes));
+        acc0 = @mulAdd(VF, av0, bv0, acc0);
+        acc1 = @mulAdd(VF, av1, bv1, acc1);
+    }
+    while (i + lane_bytes <= a.len) : (i += lane_bytes) {
+        const av: VF = @floatFromInt(loadVector(VI, a.ptr + i));
+        const bv: VF = @floatFromInt(loadVector(VI, b.ptr + i));
+        acc0 = @mulAdd(VF, av, bv, acc0);
+    }
+
+    var sum: f64 = @reduce(.Add, acc0 + acc1);
+    while (i < a.len) : (i += @sizeOf(T)) {
+        const x: f64 = @floatFromInt(loadElement(T, a.ptr + i));
+        const y: f64 = @floatFromInt(loadElement(T, b.ptr + i));
+        sum += x * y;
+    }
+    return sum;
+}
+
+/// Dot product of `a.len / 4` i32 elements accumulated in `f64` via SIMD FMA.
+/// Every `i32` converts losslessly to `f64`; accumulation matches the generic
+/// `f64` scoring path (exact below ~2^53, approximate beyond).
+pub fn dotI32(a: []const u8, b: []const u8) f64 {
+    return dotInt32F64(i32, a, b);
+}
+
+/// Dot product of `a.len / 4` u32 elements accumulated in `f64` via SIMD FMA.
+/// Every `u32` converts losslessly to `f64`; accumulation matches the generic
+/// `f64` scoring path (exact below ~2^53, approximate beyond).
+pub fn dotU32(a: []const u8, b: []const u8) f64 {
+    return dotInt32F64(u32, a, b);
+}
+
 /// Reference implementation used by the kernel tests.
 fn scalarDot(comptime T: type, a: []const u8, b: []const u8) i64 {
     var sum: i64 = 0;
@@ -220,6 +270,17 @@ fn scalarDot(comptime T: type, a: []const u8, b: []const u8) i64 {
         const x = loadElement(T, a.ptr + i);
         const y = loadElement(T, b.ptr + i);
         sum += @as(i64, x) * @as(i64, y);
+    }
+    return sum;
+}
+
+fn scalarDotF64(comptime T: type, a: []const u8, b: []const u8) f64 {
+    var sum: f64 = 0;
+    var i: usize = 0;
+    while (i < a.len) : (i += @sizeOf(T)) {
+        const x: f64 = @floatFromInt(loadElement(T, a.ptr + i));
+        const y: f64 = @floatFromInt(loadElement(T, b.ptr + i));
+        sum += x * y;
     }
     return sum;
 }
@@ -305,4 +366,44 @@ test "typed kernels handle extreme element values" {
     var u16_max: [128]u8 = undefined;
     @memset(&u16_max, 0xff);
     try std.testing.expectEqual(@as(u64, 64 * 65535 * 65535), dotU16(&u16_max, &u16_max));
+}
+
+test "typed 32-bit kernels match scalar f64 arithmetic" {
+    if (!little_endian) return;
+
+    const lengths = [_]usize{ 1, 3, 4, 5, 7, 8, 9, 383, 384, 2047 };
+    var a: [2047 * 4]u8 = undefined;
+    var b: [2047 * 4]u8 = undefined;
+
+    for (lengths) |dims| {
+        const bytes = dims * @sizeOf(i32);
+        fillTestBytes(a[0..bytes], 9);
+        fillTestBytes(b[0..bytes], 10);
+        try std.testing.expectApproxEqRel(
+            scalarDotF64(i32, a[0..bytes], b[0..bytes]),
+            dotI32(a[0..bytes], b[0..bytes]),
+            1e-12,
+        );
+
+        fillTestBytes(a[0..bytes], 11);
+        fillTestBytes(b[0..bytes], 12);
+        try std.testing.expectApproxEqRel(
+            scalarDotF64(u32, a[0..bytes], b[0..bytes]),
+            dotU32(a[0..bytes], b[0..bytes]),
+            1e-12,
+        );
+    }
+
+    // Extreme values: i32 min and u32 max.
+    var i32_min: [64 * 4]u8 = undefined;
+    for (0..64) |i| {
+        std.mem.writeInt(i32, i32_min[i * 4 ..][0..4], std.math.minInt(i32), .little);
+    }
+    const expected_i32_min: f64 = 64.0 * 2147483648.0 * 2147483648.0;
+    try std.testing.expectApproxEqRel(expected_i32_min, dotI32(&i32_min, &i32_min), 1e-12);
+
+    var u32_max: [64 * 4]u8 = undefined;
+    @memset(&u32_max, 0xff);
+    const expected_u32_max: f64 = 64.0 * 4294967295.0 * 4294967295.0;
+    try std.testing.expectApproxEqRel(expected_u32_max, dotU32(&u32_max, &u32_max), 1e-12);
 }

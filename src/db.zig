@@ -533,7 +533,7 @@ pub const Collection = struct {
         // Typed fast path. Values must fit the stored type: otherwise the
         // generic path preserves the historical behavior for arbitrary i256
         // query components.
-        if (kernels.little_endian and c.elem_size <= 2 and c.queryFits(query)) {
+        if (kernels.little_endian and (c.elem_size <= 2 or c.elem_size == 4) and c.queryFits(query)) {
             const query_bytes = try c.encodeQuery(gpa, query);
             defer gpa.free(query_bytes);
 
@@ -546,6 +546,10 @@ pub const Collection = struct {
                     c.searchTyped(gpa, query_bytes, query_norm, k, i64, kernels.dotI16)
                 else
                     c.searchTyped(gpa, query_bytes, query_norm, k, u64, kernels.dotU16),
+                4 => return if (c.signed)
+                    c.searchTyped(gpa, query_bytes, query_norm, k, f64, kernels.dotI32)
+                else
+                    c.searchTyped(gpa, query_bytes, query_norm, k, f64, kernels.dotU32),
                 else => unreachable,
             }
         }
@@ -618,7 +622,7 @@ pub const Collection = struct {
 
             const start: usize = offsets[slot];
             const bytes = dims_ptr[start..][0..stride];
-            const score: f64 = @floatFromInt(dot(bytes, query_bytes));
+            const score: f64 = if (Acc == f64) dot(bytes, query_bytes) else @floatFromInt(dot(bytes, query_bytes));
             if (want_all) {
                 try top.hits.append(gpa, .{ .id = slot_ids[slot], .score = score });
             } else if (!full) {
@@ -833,7 +837,7 @@ pub const Collection = struct {
         }
         const query_norm = @sqrt(query_norm_sq);
 
-        if (kernels.little_endian and c.elem_size <= 2 and c.queryFits(query)) {
+        if (kernels.little_endian and (c.elem_size <= 2 or c.elem_size == 4) and c.queryFits(query)) {
             const query_bytes = try c.encodeQuery(gpa, query);
             defer gpa.free(query_bytes);
 
@@ -846,6 +850,10 @@ pub const Collection = struct {
                     c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, i64, kernels.dotI16)
                 else
                     c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, u64, kernels.dotU16),
+                4 => return if (c.signed)
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, f64, kernels.dotI32)
+                else
+                    c.searchIvfListsTyped(gpa, query_bytes, query_norm, k, idx, list_ids, f64, kernels.dotU32),
                 else => unreachable,
             }
         }
@@ -901,7 +909,7 @@ pub const Collection = struct {
                 if (full and scaled_qnorm * norms[slot] <= worst) continue;
 
                 const bytes = dims_ptr[@as(usize, offsets[slot])..][0..stride];
-                const score: f64 = @floatFromInt(dot(bytes, query_bytes));
+                const score: f64 = if (Acc == f64) dot(bytes, query_bytes) else @floatFromInt(dot(bytes, query_bytes));
                 if (want_all) {
                     try top.hits.append(gpa, .{ .id = id, .score = score });
                 } else if (!full) {
@@ -1466,6 +1474,52 @@ test "typed fast path matches the generic scan" {
                 try testing.expectEqual(g.id, t.id);
                 try testing.expectEqual(g.score, t.score);
             }
+        }
+    }
+
+    // 32-bit signed and unsigned take the SIMD f64 fast path.
+    const i32c = try db.add_collection(testing.allocator, 4, true, 9);
+    const u32c = try db.add_collection(testing.allocator, 4, false, 9);
+    const i32_vecs = [_][]const i256{
+        &.{ -100000, 200000, 0, 1, -1, 42, -42, 123456, 7 },
+        &.{ 50000, -50000, 10, -10, 15, -15, 20, -20, -3 },
+        &.{ 0, 0, 0, 0, 0, 0, 0, 0, 999999 },
+    };
+    const u32_vecs = [_][]const i256{
+        &.{ 100000, 200000, 0, 1, 2, 42, 84, 123456, 7 },
+        &.{ 50000, 60000, 10, 20, 15, 25, 30, 40, 3 },
+        &.{ 0, 0, 0, 0, 0, 0, 0, 0, 1000000 },
+    };
+    for (i32_vecs) |v| _ = try i32c.add_vector(testing.allocator, v);
+    for (u32_vecs) |v| _ = try u32c.add_vector(testing.allocator, v);
+
+    const q32 = [_]i256{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    var q32_norm_sq: f64 = 0;
+    for (q32) |elem| {
+        const f: f64 = @floatFromInt(elem);
+        q32_norm_sq += f * f;
+    }
+    const q32_norm = @sqrt(q32_norm_sq);
+
+    for ([_]u16{ 0, 1, 2 }) |k| {
+        const typed_i32 = try i32c.search(testing.allocator, &q32, k);
+        defer testing.allocator.free(typed_i32);
+        const generic_i32 = try i32c.searchGeneric(testing.allocator, &q32, q32_norm, k);
+        defer testing.allocator.free(generic_i32);
+        try testing.expectEqual(generic_i32.len, typed_i32.len);
+        for (typed_i32, generic_i32) |t, g| {
+            try testing.expectEqual(g.id, t.id);
+            try testing.expectApproxEqRel(g.score, t.score, 1e-12);
+        }
+
+        const typed_u32 = try u32c.search(testing.allocator, &q32, k);
+        defer testing.allocator.free(typed_u32);
+        const generic_u32 = try u32c.searchGeneric(testing.allocator, &q32, q32_norm, k);
+        defer testing.allocator.free(generic_u32);
+        try testing.expectEqual(generic_u32.len, typed_u32.len);
+        for (typed_u32, generic_u32) |t, g| {
+            try testing.expectEqual(g.id, t.id);
+            try testing.expectApproxEqRel(g.score, t.score, 1e-12);
         }
     }
 }
