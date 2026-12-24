@@ -694,28 +694,22 @@ pub const Store = struct {
         };
         try live.append(gpa, true);
 
-        const raw_buf = gpa.alloc(u8, stride) catch return error.OutOfMemory;
-        defer gpa.free(raw_buf);
+        c.reserveForRestore(gpa, @intCast(count)) catch return error.OutOfMemory;
 
         var restored: u64 = 0;
         while (restored < count) : (restored += 1) {
             const id = r.takeInt(u64, .little) catch return error.CorruptPersistence;
             if (id >= next_id) return error.CorruptPersistence;
-            r.readSliceAll(raw_buf) catch return error.CorruptPersistence;
+            const raw_slice = r.take(stride) catch return error.CorruptPersistence;
 
             const text_len = r.takeInt(u32, .little) catch return error.CorruptPersistence;
             if (text_len > r.bufferedLen()) return error.CorruptPersistence;
-            var text_buf: []u8 = &.{};
-            if (text_len > 0) {
-                text_buf = gpa.alloc(u8, text_len) catch return error.OutOfMemory;
-                r.readSliceAll(text_buf) catch {
-                    gpa.free(text_buf);
-                    return error.CorruptPersistence;
-                };
-            }
-            defer if (text_buf.len > 0) gpa.free(text_buf);
+            const text_slice: []const u8 = if (text_len > 0)
+                r.take(text_len) catch return error.CorruptPersistence
+            else
+                &.{};
 
-            c.restore_vector(gpa, id, raw_buf, text_buf) catch |err| switch (err) {
+            c.restore_vector(gpa, id, raw_slice, text_slice) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.CorruptPersistence,
             };
@@ -749,8 +743,8 @@ pub const Store = struct {
             const expected_crc = std.mem.readInt(u32, header[12..16], .little);
             if (payload_len == 0 or payload_len > wal_max_payload) break;
 
-            const payload = gpa.alloc(u8, payload_len) catch return error.OutOfMemory;
-            defer gpa.free(payload);
+            self.payload.resize(gpa, payload_len) catch return error.OutOfMemory;
+            const payload = self.payload.items;
             r.readSliceAll(payload) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => return error.PersistenceFailed,

@@ -362,9 +362,10 @@ fn serveConnection(server: *vectord.proto.Server, gpa: std.mem.Allocator, io: st
         const maybe_line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
                 // The too-long line was not consumed, so we cannot resync;
-                // report it and end this connection.
-                try response.appendSlice(gpa, "ERR BadRequest\n");
-                try writer.interface.writeAll(response.items);
+                // report it and end this connection. Write directly instead
+                // of appending to `response`, which still holds the previous
+                // command's reply.
+                try writer.interface.writeAll("ERR BadRequest\n");
                 try writer.interface.flush();
                 return;
             },

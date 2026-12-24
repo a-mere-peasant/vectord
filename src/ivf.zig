@@ -24,8 +24,46 @@ pub const ScoredList = struct {
     list: u32,
 };
 
+/// Maximum `nprobe` supported by the zero-allocation `selectProbeLists` path.
+pub const max_stack_probe: usize = 64;
+
 fn scoreAsc(_: void, a: ScoredList, b: ScoredList) bool {
-    return a.score < b.score;
+    return a.score < b.score or (a.score == b.score and a.list < b.list);
+}
+
+fn scoreMaxHeapGt(a: ScoredList, b: ScoredList) bool {
+    return a.score > b.score or (a.score == b.score and a.list > b.list);
+}
+
+fn siftDownMaxHeap(heap: []ScoredList, start: usize) void {
+    var i = start;
+    const len = heap.len;
+    while (true) {
+        const left = 2 * i + 1;
+        if (left >= len) break;
+        const right = left + 1;
+        var largest = left;
+        if (right < len and scoreMaxHeapGt(heap[right], heap[left])) {
+            largest = right;
+        }
+        if (!scoreMaxHeapGt(heap[largest], heap[i])) break;
+        const tmp = heap[i];
+        heap[i] = heap[largest];
+        heap[largest] = tmp;
+        i = largest;
+    }
+}
+
+fn siftUpMaxHeap(heap: []ScoredList, start: usize) void {
+    var i = start;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (!scoreMaxHeapGt(heap[i], heap[parent])) break;
+        const tmp = heap[i];
+        heap[i] = heap[parent];
+        heap[parent] = tmp;
+        i = parent;
+    }
 }
 
 /// One IVF index over a fixed dimensionality.
@@ -129,17 +167,62 @@ pub const Ivf = struct {
         const counts = try gpa.alloc(usize, self.nlist);
         defer gpa.free(counts);
 
+        const work = count * @as(usize, self.nlist) * self.dims;
+        const cpu_count = std.Thread.getCpuCount() catch 1;
+        const max_threads: usize = @min(@max(cpu_count, 1), 8);
+        const num_threads: usize = if (work >= 2_000_000 and count >= max_threads * 4)
+            max_threads
+        else
+            1;
+
+        const assignments: []u32 = if (num_threads > 1) try gpa.alloc(u32, count) else &.{};
+        defer if (num_threads > 1) gpa.free(assignments);
+
         var iter: usize = 0;
         while (iter < iterations) : (iter += 1) {
             @memset(sums, 0);
             @memset(counts, 0);
 
-            for (0..count) |p| {
-                const point = sample[p * self.dims ..][0..self.dims];
-                const list = self.nearest(point);
-                const base = @as(usize, list) * self.dims;
-                for (point, 0..) |v, d| sums[base + d] += v;
-                counts[list] += 1;
+            if (num_threads > 1) {
+                var threads: [8]?std.Thread = @splat(null);
+                const chunk = (count + num_threads - 1) / num_threads;
+                for (1..num_threads) |t| {
+                    const start = t * chunk;
+                    if (start >= count) break;
+                    const end = @min(start + chunk, count);
+                    threads[t] = std.Thread.spawn(.{}, assignSampleRange, .{
+                        self,
+                        sample,
+                        assignments,
+                        start,
+                        end,
+                    }) catch blk: {
+                        assignSampleRange(self, sample, assignments, start, end);
+                        break :blk null;
+                    };
+                }
+                assignSampleRange(self, sample, assignments, 0, @min(chunk, count));
+                for (threads[1..num_threads]) |maybe_t| {
+                    if (maybe_t) |thread| thread.join();
+                }
+
+                // Accumulate in exact sequential order so centroid means are
+                // bit-for-bit identical to single-threaded training.
+                for (0..count) |p| {
+                    const list = assignments[p];
+                    const point = sample[p * self.dims ..][0..self.dims];
+                    const base = @as(usize, list) * self.dims;
+                    for (point, 0..) |v, d| sums[base + d] += v;
+                    counts[list] += 1;
+                }
+            } else {
+                for (0..count) |p| {
+                    const point = sample[p * self.dims ..][0..self.dims];
+                    const list = self.nearest(point);
+                    const base = @as(usize, list) * self.dims;
+                    for (point, 0..) |v, d| sums[base + d] += v;
+                    counts[list] += 1;
+                }
             }
 
             for (0..self.nlist) |i| {
@@ -153,16 +236,50 @@ pub const Ivf = struct {
         }
     }
 
-    /// Returns the centroid index closest to `point` under squared L2.
+    fn assignSampleRange(
+        self: *const Ivf,
+        sample: []const f32,
+        assignments: []u32,
+        start: usize,
+        end: usize,
+    ) void {
+        const dims = self.dims;
+        var p = start;
+        while (p < end) : (p += 1) {
+            assignments[p] = self.nearest(sample[p * dims ..][0..dims]);
+        }
+    }
+
+    /// Returns the centroid index closest to `point` under squared L2
+    /// (first wins on ties). Processes 4 centroids per pass over `point`.
     pub fn nearest(self: *const Ivf, point: []const f32) u32 {
         std.debug.assert(point.len == self.dims);
 
         var best: u32 = 0;
         var best_dist: f32 = std.math.inf(f32);
         const dims = self.dims;
-        for (0..self.nlist) |i| {
-            const centroid = self.centroids.items[i * dims ..][0..dims];
-            const dist = kernels.sqDistF32(point, centroid);
+        const c_ptr = self.centroids.items.ptr;
+        const nlist: usize = self.nlist;
+
+        var i: usize = 0;
+        while (i + 4 <= nlist) : (i += 4) {
+            const base = i * dims;
+            const d4 = kernels.sqDistF32x4(
+                point,
+                c_ptr[base..][0..dims],
+                c_ptr[base + dims ..][0..dims],
+                c_ptr[base + dims * 2 ..][0..dims],
+                c_ptr[base + dims * 3 ..][0..dims],
+            );
+            inline for (0..4) |k| {
+                if (d4[k] < best_dist) {
+                    best_dist = d4[k];
+                    best = @intCast(i + k);
+                }
+            }
+        }
+        while (i < nlist) : (i += 1) {
+            const dist = kernels.sqDistF32(point, c_ptr[i * dims ..][0..dims]);
             if (dist < best_dist) {
                 best_dist = dist;
                 best = @intCast(i);
@@ -204,65 +321,125 @@ pub const Ivf = struct {
         return true;
     }
 
-    /// Writes the `probe` nearest centroid indices into `out` (up to `nprobe`).
-    /// Uses a bounded insertion scan when `probe` is much smaller than `nlist`
-    /// to avoid sorting all centroids on every query.
+    /// Writes up to `min(nprobe, nlist, out.len, max_stack_probe)` nearest
+    /// centroid indices into `out` without heap allocation. For larger probe
+    /// counts, call `selectProbeListsAlloc`.
     pub fn selectProbeLists(self: *const Ivf, query: []const f32, out: []u32) usize {
         std.debug.assert(query.len == self.dims);
-        const probe = @min(@min(self.nprobe, self.nlist), @as(u32, @intCast(out.len)));
+        const probe: usize = @min(@min(@as(usize, self.nprobe), @as(usize, self.nlist)), @min(out.len, max_stack_probe));
         if (probe == 0) return 0;
 
         const dims = self.dims;
-        var scores: [64]f32 = undefined;
-        if (probe <= scores.len) {
-            var len: usize = 0;
-            for (0..self.nlist) |i| {
-                const dist = kernels.sqDistF32(query, self.centroids.items[i * dims ..][0..dims]);
-                if (len < probe) {
-                    var pos = len;
-                    while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
-                        scores[pos] = scores[pos - 1];
-                        out[pos] = out[pos - 1];
-                    }
-                    scores[pos] = dist;
-                    out[pos] = @intCast(i);
-                    len += 1;
-                } else if (dist < scores[len - 1]) {
-                    var pos = len - 1;
-                    while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
-                        scores[pos] = scores[pos - 1];
-                        out[pos] = out[pos - 1];
-                    }
-                    scores[pos] = dist;
-                    out[pos] = @intCast(i);
-                }
-            }
-            return len;
-        }
+        const c_ptr = self.centroids.items.ptr;
+        const nlist: usize = self.nlist;
+        var scores: [max_stack_probe]f32 = undefined;
+        var len: usize = 0;
 
-        // Larger nprobe: caller should use `selectProbeListsAlloc`.
-        unreachable;
+        var i: usize = 0;
+        while (i + 4 <= nlist) : (i += 4) {
+            const base = i * dims;
+            const d4 = kernels.sqDistF32x4(
+                query,
+                c_ptr[base..][0..dims],
+                c_ptr[base + dims ..][0..dims],
+                c_ptr[base + dims * 2 ..][0..dims],
+                c_ptr[base + dims * 3 ..][0..dims],
+            );
+            inline for (0..4) |k| {
+                insertProbeCandidate(&scores, out, &len, probe, d4[k], @intCast(i + k));
+            }
+        }
+        while (i < nlist) : (i += 1) {
+            const dist = kernels.sqDistF32(query, c_ptr[i * dims ..][0..dims]);
+            insertProbeCandidate(&scores, out, &len, probe, dist, @intCast(i));
+        }
+        return len;
     }
 
-    /// Allocates and returns the `nprobe` nearest list indices. Used only when
-    /// `nprobe > 64` (small probes use the zero-alloc `selectProbeLists`).
+    inline fn insertProbeCandidate(
+        scores: *[max_stack_probe]f32,
+        out: []u32,
+        len: *usize,
+        probe: usize,
+        dist: f32,
+        list_idx: u32,
+    ) void {
+        if (len.* < probe) {
+            var pos = len.*;
+            while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
+                scores[pos] = scores[pos - 1];
+                out[pos] = out[pos - 1];
+            }
+            scores[pos] = dist;
+            out[pos] = list_idx;
+            len.* += 1;
+        } else if (dist < scores[len.* - 1]) {
+            var pos = len.* - 1;
+            while (pos > 0 and scores[pos - 1] > dist) : (pos -= 1) {
+                scores[pos] = scores[pos - 1];
+                out[pos] = out[pos - 1];
+            }
+            scores[pos] = dist;
+            out[pos] = list_idx;
+        }
+    }
+
+    /// Allocates and returns the `nprobe` nearest list indices using a bounded
+    /// max-heap (`O(nlist log nprobe)`). Used when `nprobe > max_stack_probe`.
     pub fn selectProbeListsAlloc(self: *const Ivf, gpa: std.mem.Allocator, query: []const f32) ![]u32 {
         std.debug.assert(query.len == self.dims);
-        const scored = try gpa.alloc(ScoredList, self.nlist);
-        defer gpa.free(scored);
+        const probe: usize = @min(self.nprobe, self.nlist);
+        const out = try gpa.alloc(u32, probe);
+        if (probe == 0) return out;
+        errdefer gpa.free(out);
+
+        const heap = try gpa.alloc(ScoredList, probe);
+        defer gpa.free(heap);
 
         const dims = self.dims;
-        for (0..self.nlist) |i| {
-            scored[i] = .{
-                .score = kernels.sqDistF32(query, self.centroids.items[i * dims ..][0..dims]),
+        const c_ptr = self.centroids.items.ptr;
+        const nlist: usize = self.nlist;
+        var heap_len: usize = 0;
+
+        var i: usize = 0;
+        while (i + 4 <= nlist) : (i += 4) {
+            const base = i * dims;
+            const d4 = kernels.sqDistF32x4(
+                query,
+                c_ptr[base..][0..dims],
+                c_ptr[base + dims ..][0..dims],
+                c_ptr[base + dims * 2 ..][0..dims],
+                c_ptr[base + dims * 3 ..][0..dims],
+            );
+            inline for (0..4) |k| {
+                const cand = ScoredList{ .score = d4[k], .list = @intCast(i + k) };
+                if (heap_len < probe) {
+                    heap[heap_len] = cand;
+                    siftUpMaxHeap(heap[0 .. heap_len + 1], heap_len);
+                    heap_len += 1;
+                } else if (scoreMaxHeapGt(heap[0], cand)) {
+                    heap[0] = cand;
+                    siftDownMaxHeap(heap, 0);
+                }
+            }
+        }
+        while (i < nlist) : (i += 1) {
+            const cand = ScoredList{
+                .score = kernels.sqDistF32(query, c_ptr[i * dims ..][0..dims]),
                 .list = @intCast(i),
             };
+            if (heap_len < probe) {
+                heap[heap_len] = cand;
+                siftUpMaxHeap(heap[0 .. heap_len + 1], heap_len);
+                heap_len += 1;
+            } else if (scoreMaxHeapGt(heap[0], cand)) {
+                heap[0] = cand;
+                siftDownMaxHeap(heap, 0);
+            }
         }
-        std.mem.sort(ScoredList, scored, {}, scoreAsc);
 
-        const probe = @min(self.nprobe, self.nlist);
-        const out = try gpa.alloc(u32, probe);
-        for (0..probe) |i| out[i] = scored[i].list;
+        std.mem.sort(ScoredList, heap[0..heap_len], {}, scoreAsc);
+        for (0..heap_len) |idx| out[idx] = heap[idx].list;
         return out;
     }
 
@@ -274,7 +451,7 @@ pub const Ivf = struct {
         query: []const f32,
         out: *std.ArrayList(u64),
     ) !void {
-        var stack_lists: [64]u32 = undefined;
+        var stack_lists: [max_stack_probe]u32 = undefined;
         const probe = @min(self.nprobe, self.nlist);
         const list_ids = if (probe <= stack_lists.len)
             stack_lists[0..self.selectProbeLists(query, &stack_lists)]
@@ -334,4 +511,36 @@ test "IVF trains, assigns, probes, and removes ids" {
     try index.gatherCandidates(testing.allocator, &near_zero, &candidates);
     for (candidates.items) |id| try testing.expect(id != 0);
     try testing.expectEqual(@as(usize, count - 1), index.indexedCount());
+}
+
+test "IVF selectProbeListsAlloc matches exact nearest centroids" {
+    const dims = 4;
+    const nlist: u32 = 80;
+    const nprobe: u32 = 70;
+    var index = try Ivf.init(testing.allocator, dims, nlist, nprobe);
+    defer index.deinit(testing.allocator);
+
+    for (0..nlist) |i| {
+        const v: f32 = @floatFromInt(i);
+        index.centroids.items[i * dims + 0] = v;
+        index.centroids.items[i * dims + 1] = 0;
+        index.centroids.items[i * dims + 2] = 0;
+        index.centroids.items[i * dims + 3] = 0;
+    }
+
+    const q = [_]f32{ 0.1, 0, 0, 0 };
+    const lists = try index.selectProbeListsAlloc(testing.allocator, &q);
+    defer testing.allocator.free(lists);
+    try testing.expectEqual(@as(usize, nprobe), lists.len);
+    for (0..nprobe) |i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), lists[i]);
+    }
+
+    // selectProbeLists clamps safely to max_stack_probe instead of panicking.
+    var big_out: [80]u32 = undefined;
+    const n = index.selectProbeLists(&q, &big_out);
+    try testing.expectEqual(max_stack_probe, n);
+    for (0..n) |i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), big_out[i]);
+    }
 }

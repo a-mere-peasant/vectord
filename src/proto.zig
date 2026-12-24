@@ -73,6 +73,9 @@ pub const Server = struct {
     /// `db.collections.items`.
     live: std.ArrayList(bool),
 
+    /// Cached count of `true` entries in `live` so `LIST` avoids a double scan.
+    live_count: usize = 0,
+
     /// Guards `db` and `live`: `SEARCH`/`GETTEXT`/`LIST`/`PING` hold it
     /// shared, every mutation holds it exclusively.
     lock: std.Io.RwLock = .init,
@@ -84,7 +87,7 @@ pub const Server = struct {
         var database = try db.Database.init(gpa);
         errdefer database.deinit(gpa);
         const live = try std.ArrayList(bool).initCapacity(gpa, db.Database.initial_collection_capacity);
-        return .{ .db = database, .live = live, .lock = .init };
+        return .{ .db = database, .live = live, .live_count = 0, .lock = .init };
     }
 
     /// Creates a server backed by `data_dir`. Existing state is restored from
@@ -101,7 +104,11 @@ pub const Server = struct {
         errdefer live.deinit(gpa);
 
         const st = try store_mod.Store.init(gpa, io, data_dir, &database, &live, options);
-        return .{ .db = database, .live = live, .lock = .init, .store = st };
+        var live_count: usize = 0;
+        for (live.items) |is_live| {
+            if (is_live) live_count += 1;
+        }
+        return .{ .db = database, .live = live, .live_count = live_count, .lock = .init, .store = st };
     }
 
     /// Returns whether the final persistence checkpoint succeeded. In-memory
@@ -156,7 +163,9 @@ pub const Server = struct {
         }
         const trimmed = std.mem.trim(u8, line, " \r\n");
 
-        const shared = isReadOnly(trimmed);
+        var tokens = std.mem.tokenizeScalar(u8, trimmed, ' ');
+        const command = tokens.next();
+        const shared = isReadOnlyCommand(command, tokens);
         if (shared) {
             s.lock.lockSharedUncancelable(io);
         } else {
@@ -164,17 +173,21 @@ pub const Server = struct {
         }
         defer if (shared) s.lock.unlockShared(io) else s.lock.unlock(io);
 
-        s.dispatch(gpa, trimmed, out) catch |err| switch (err) {
+        s.dispatch(gpa, trimmed, command, &tokens, out) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => try writeError(out, gpa, err),
         };
     }
 
-    fn dispatch(s: *Server, gpa: std.mem.Allocator, line: []const u8, out: *std.ArrayList(u8)) CommandError!void {
-        if (line.len == 0) return error.BadRequest;
-
-        var tokens = std.mem.tokenizeScalar(u8, line, ' ');
-        const command = tokens.next() orelse return error.BadRequest;
+    fn dispatch(
+        s: *Server,
+        gpa: std.mem.Allocator,
+        line: []const u8,
+        maybe_command: ?[]const u8,
+        tokens: *std.mem.TokenIterator(u8, .scalar),
+        out: *std.ArrayList(u8),
+    ) CommandError!void {
+        const command = maybe_command orelse return error.BadRequest;
 
         if (std.mem.eql(u8, command, "PING")) {
             try out.appendSlice(gpa, "PONG\n");
@@ -213,6 +226,7 @@ pub const Server = struct {
             }
             _ = try s.db.add_collection(gpa, elem_size, signed, dims);
             s.live.appendAssumeCapacity(true);
+            s.live_count += 1;
             s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{handle});
             return;
@@ -221,11 +235,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, command, "LIST")) {
             if (tokens.next() != null) return error.BadRequest;
 
-            var live_count: usize = 0;
-            for (s.live.items) |is_live| {
-                if (is_live) live_count += 1;
-            }
-            try out.print(gpa, "OK {d}\n", .{live_count});
+            try out.print(gpa, "OK {d}\n", .{s.live_count});
             for (s.live.items, 0..) |is_live, handle| {
                 if (!is_live) continue;
                 const c = &s.db.collections.items[handle];
@@ -242,19 +252,26 @@ pub const Server = struct {
 
         if (std.mem.eql(u8, command, "ADD")) {
             try s.ensurePersistReady();
-            const handle = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
-            var values: std.ArrayList(i256) = .empty;
-            defer values.deinit(gpa);
-            try parseValues(gpa, &tokens, &values);
+            var values_buf: [2047]i256 = undefined;
+            const values = try parseValuesInto(tokens, &values_buf, c.size);
 
-            if (s.store) |*st| {
-                const raw = try c.encode_vector(gpa, values.items);
-                defer gpa.free(raw);
-                try st.logAddVector(gpa, @intCast(handle), c.next_id, raw);
-            }
-            const id = try c.add_vector(gpa, values.items);
+            const id = if (s.store) |*st| blk: {
+                const stride: usize = @as(usize, c.size) * c.elem_size;
+                var stack_raw: [8192]u8 = undefined;
+                const heap_raw: []u8 = if (stride > stack_raw.len) try gpa.alloc(u8, stride) else &.{};
+                defer if (stride > stack_raw.len) gpa.free(heap_raw);
+                const raw: []u8 = if (stride <= stack_raw.len) stack_raw[0..stride] else heap_raw;
+
+                try c.encodeVectorInto(values, raw);
+                const prep = try c.prepareAdd(gpa);
+                errdefer c.rollbackAdd(gpa, prep);
+                try st.logAddVector(gpa, @intCast(handle), prep.id, raw);
+                break :blk c.commitAddRaw(gpa, prep, raw);
+            } else try c.add_vector(gpa, values);
+
             s.maybeCompact();
             try out.print(gpa, "OK {d}\n", .{id});
             return;
@@ -262,8 +279,8 @@ pub const Server = struct {
 
         if (std.mem.eql(u8, command, "DEL")) {
             try s.ensurePersistReady();
-            const handle = try nextU64(&tokens);
-            const vector_id = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
+            const vector_id = try nextU64(tokens);
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
             if (!c.has_vector(vector_id)) return error.NoSuchVector;
@@ -281,32 +298,23 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "SEARCH")) {
-            const handle = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
             const k_tok = tokens.next() orelse return error.BadRequest;
             const k = std.fmt.parseInt(u16, k_tok, 10) catch return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
-            var query: std.ArrayList(i256) = .empty;
-            defer query.deinit(gpa);
-            try parseValues(gpa, &tokens, &query);
+            var query_buf: [2047]i256 = undefined;
+            const query = try parseValuesInto(tokens, &query_buf, c.size);
 
-            const hits = try c.search(gpa, query.items, k);
+            const hits = try c.search(gpa, query, k);
             defer gpa.free(hits);
 
-            try out.print(gpa, "OK {d}\n", .{hits.len});
-            for (hits) |hit| {
-                try out.print(gpa, "HIT {d} {d}", .{ hit.id, hit.score });
-                if (c.get_text(hit.id)) |text| {
-                    try out.append(gpa, ' ');
-                    try out.appendSlice(gpa, text);
-                }
-                try out.append(gpa, '\n');
-            }
+            try formatHits(gpa, out, c, hits);
             return;
         }
 
         if (std.mem.eql(u8, command, "INDEX")) {
-            const handle = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
             const action = tokens.next() orelse return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
@@ -364,28 +372,19 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "SEARCH_ANN")) {
-            const handle = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
             const k_tok = tokens.next() orelse return error.BadRequest;
             const k = std.fmt.parseInt(u16, k_tok, 10) catch return error.BadRequest;
             if (k == 0) return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
-            var query: std.ArrayList(i256) = .empty;
-            defer query.deinit(gpa);
-            try parseValues(gpa, &tokens, &query);
+            var query_buf: [2047]i256 = undefined;
+            const query = try parseValuesInto(tokens, &query_buf, c.size);
 
-            const hits = try c.searchAnn(gpa, query.items, k);
+            const hits = try c.searchAnn(gpa, query, k);
             defer gpa.free(hits);
 
-            try out.print(gpa, "OK {d}\n", .{hits.len});
-            for (hits) |hit| {
-                try out.print(gpa, "HIT {d} {d}", .{ hit.id, hit.score });
-                if (c.get_text(hit.id)) |text| {
-                    try out.append(gpa, ' ');
-                    try out.appendSlice(gpa, text);
-                }
-                try out.append(gpa, '\n');
-            }
+            try formatHits(gpa, out, c, hits);
             return;
         }
 
@@ -417,8 +416,8 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, command, "GETTEXT")) {
-            const handle = try nextU64(&tokens);
-            const vector_id = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
+            const vector_id = try nextU64(tokens);
             if (tokens.next() != null) return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
 
@@ -435,7 +434,7 @@ pub const Server = struct {
 
         if (std.mem.eql(u8, command, "DROP")) {
             try s.ensurePersistReady();
-            const handle = try nextU64(&tokens);
+            const handle = try nextU64(tokens);
             if (tokens.next() != null) return error.BadRequest;
             const c = s.collection(handle) orelse return error.NoSuchCollection;
             if (s.store) |*st| {
@@ -443,6 +442,7 @@ pub const Server = struct {
             }
             c.deinit(gpa);
             s.live.items[@intCast(handle)] = false;
+            s.live_count -= 1;
             s.maybeCompact();
             try out.appendSlice(gpa, "OK\n");
             return;
@@ -461,13 +461,27 @@ pub const Server = struct {
     }
 };
 
+fn formatHits(gpa: std.mem.Allocator, out: *std.ArrayList(u8), c: *const db.Collection, hits: []const db.Hit) error{OutOfMemory}!void {
+    try out.print(gpa, "OK {d}\n", .{hits.len});
+    const has_text = c.text_count > 0;
+    for (hits) |hit| {
+        try out.print(gpa, "HIT {d} {d}", .{ hit.id, hit.score });
+        if (has_text) {
+            if (c.get_text(hit.id)) |text| {
+                try out.append(gpa, ' ');
+                try out.appendSlice(gpa, text);
+            }
+        }
+        try out.append(gpa, '\n');
+    }
+}
+
 /// Commands that only observe shared state and therefore run under the
 /// shared lock. Everything else — including unknown commands — runs under
 /// the exclusive lock. `INDEX ... STATUS` is the only index subcommand that
 /// is read-only; BUILD/PROBE/DROP mutate the collection.
-fn isReadOnly(line: []const u8) bool {
-    var tokens = std.mem.tokenizeScalar(u8, line, ' ');
-    const command = tokens.next() orelse return false;
+fn isReadOnlyCommand(maybe_command: ?[]const u8, rest_tokens: std.mem.TokenIterator(u8, .scalar)) bool {
+    const command = maybe_command orelse return false;
 
     if (std.mem.eql(u8, command, "PING") or
         std.mem.eql(u8, command, "LIST") or
@@ -479,8 +493,9 @@ fn isReadOnly(line: []const u8) bool {
     }
 
     if (std.mem.eql(u8, command, "INDEX")) {
-        _ = tokens.next() orelse return false; // collection handle
-        const action = tokens.next() orelse return false;
+        var peek = rest_tokens;
+        _ = peek.next() orelse return false; // collection handle
+        const action = peek.next() orelse return false;
         return std.mem.eql(u8, action, "STATUS");
     }
 
@@ -493,13 +508,36 @@ fn nextU64(tokens: *std.mem.TokenIterator(u8, .scalar)) CommandError!u64 {
     return std.fmt.parseInt(u64, tok, 10) catch error.BadRequest;
 }
 
-/// Consumes every remaining token as an `i256` decimal. Dimension-count
-/// validation belongs to the engine, which reports `DimensionMismatch`.
-fn parseValues(gpa: std.mem.Allocator, tokens: *std.mem.TokenIterator(u8, .scalar), values: *std.ArrayList(i256)) CommandError!void {
-    while (tokens.next()) |tok| {
-        const value = std.fmt.parseInt(i256, tok, 10) catch return error.BadRequest;
-        try values.append(gpa, value);
+/// Fast decimal `i256` parser: uses native `i64` parsing for tokens up to 18
+/// bytes (which always fit in `i64` if valid), falling back to full `i256`
+/// parsing only for longer tokens.
+inline fn parseFastI256(tok: []const u8) CommandError!i256 {
+    if (tok.len <= 18) {
+        const v = std.fmt.parseInt(i64, tok, 10) catch return error.BadRequest;
+        return v;
     }
+    return std.fmt.parseInt(i256, tok, 10) catch error.BadRequest;
+}
+
+/// Consumes every remaining token as an `i256` decimal into `buf` without heap
+/// allocation. Preserves error precedence: an invalid integer anywhere in the
+/// token stream reports `BadRequest`, and a count != `expected_dims` reports
+/// `DimensionMismatch`.
+fn parseValuesInto(
+    tokens: *std.mem.TokenIterator(u8, .scalar),
+    buf: *[2047]i256,
+    expected_dims: usize,
+) CommandError![]const i256 {
+    var count: usize = 0;
+    while (tokens.next()) |tok| {
+        const value = try parseFastI256(tok);
+        if (count < expected_dims) {
+            buf[count] = value;
+        }
+        count += 1;
+    }
+    if (count != expected_dims) return error.DimensionMismatch;
+    return buf[0..expected_dims];
 }
 
 /// Renders any command failure as a stable, machine-readable error line.

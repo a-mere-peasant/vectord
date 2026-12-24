@@ -6,8 +6,9 @@ indexes them by dot product, and speaks a small line-based protocol over a Unix
 domain socket.
 
 - Exact brute-force search with cached norms and Cauchy–Schwarz pruning.
-- Typed SIMD dot products for 1- and 2-byte dimensions, with exact integer
-  accumulation; wider types use the generic `f64` path.
+- Typed SIMD dot products for 1- and 2-byte dimensions (exact integer
+  accumulation) and 4- and 8-byte dimensions (SIMD `f64` FMA); other widths
+  use the generic `f64` path.
 - Advisory IVF index with exact reranking. `SEARCH` remains exact and never
   consults the index; `SEARCH_ANN` is the opt-in approximate path.
 - Runtime element width (1–32 bytes) with an `i256` wire interchange type.
@@ -138,14 +139,15 @@ line; the connection stays usable after an error. Request lines are limited to
 | `INDEX <collection_id> PROBE <nprobe>` | `OK <nprobe>` | Set the probe count for later ANN searches. The reply is the effective, clamped value. |
 | `INDEX <collection_id> DROP` | `OK` | Drop the index. Exact search is unaffected. |
 | `SEARCH_ANN <collection_id> <k> <q0> ... <qN>` | `OK <n>` + `n` `HIT` lines | IVF candidate search with exact reranking. `k >= 1`. |
-| `SETTEXT <collection_id> <vector_id> <text>` | `OK` | Set the payload text (rest of line, may contain spaces). Empty text clears it. |
+| `SETTEXT <collection_id> <vector_id> [text]` | `OK` | Set the payload text (rest of line, may contain spaces). Empty or omitted text clears it. |
 | `GETTEXT <collection_id> <vector_id>` | `OK <text>` or `OK` | Read the payload text. |
 | `DROP <collection_id>` | `OK` | Deinit a collection. Handles are never reused. |
 
 `HIT <id> <score> [text]` includes the payload text when the vector has one.
-Scores are dot products (higher is more similar). The 1- and 2-byte fast paths
-accumulate in integers and then decode to `f64`; wider elements are scored
-directly in `f64`.
+Scores are dot products (higher is more similar; ties are ordered by ascending
+vector id). The 1- and 2-byte fast paths accumulate in integers and then decode
+to `f64`; 4- and 8-byte fast paths use SIMD `f64` FMA, and other widths are
+scored directly in `f64`.
 
 `SEARCH_ANN` probes the `nprobe` nearest L2 centroids, collects their vector
 ids, and exact-scores those candidates with the same kernel path as `SEARCH`.
